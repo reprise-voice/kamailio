@@ -659,6 +659,15 @@ protected:
 		}
 	}
 
+	// an idle consumer must still take a changed config - see
+	// PipeWorker::OnTick
+	virtual void OnTick()
+	{
+		cfg_update();
+	}
+
+	virtual double tick_interval() { return 5.0; }
+
 	virtual void OnData(kz_amqp_consumer_delivery_ptr Evt)
 	{
 		cfg_update();

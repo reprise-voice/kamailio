@@ -68,6 +68,12 @@ protected:
 	}
 
 	virtual void OnData(T msg)	= 0;
+	// Periodic tick on the worker's own loop. A worker that takes Kamailio's
+	// state only when something arrives (cfg_update in OnData) opts in by
+	// returning a period above 0: idle, it then still takes a changed
+	// config within one period, and stops holding on to the old one.
+	virtual void OnTick() {};
+	virtual double tick_interval() { return 0; };
 	virtual void OnStartEvHandlers() {};
 	virtual void OnStopEvHandlers() {};
 	virtual void OnStart() {};
@@ -92,6 +98,7 @@ protected:
 private:
 
 	ev::io data_watcher;
+	ev::timer tick_timer;
 	ev::async stopper;
 	ev::sig sigint;
 	ev::sig sigterm;
@@ -108,6 +115,12 @@ private:
 		data_watcher.set(in(), ev::READ);
 		data_watcher.set<PipeWorker, &PipeWorker::on_data>(this);
 		data_watcher.start();
+
+		if (tick_interval() > 0) {
+			tick_timer.set(raw_loop);
+			tick_timer.set<PipeWorker, &PipeWorker::on_tick>(this);
+			tick_timer.start(tick_interval(), tick_interval());
+		}
 
 		// Graceful terminate via libev is OPT-IN (handle_term_signals()).
 		// ev::sig defers the reaction to the next loop iteration — unsafe
@@ -139,8 +152,14 @@ private:
 
 		stopper.stop();
 		data_watcher.stop();
+		tick_timer.stop();
 		sigint.stop();
 		sigterm.stop();
+	}
+
+	void on_tick()
+	{
+		OnTick();
 	}
 
 	void on_stop()
@@ -247,6 +266,12 @@ protected:
 	}
 
 	virtual void OnData(T msg)	= 0;
+	// Periodic tick on the worker's own loop. A worker that takes Kamailio's
+	// state only when something arrives (cfg_update in OnData) opts in by
+	// returning a period above 0: idle, it then still takes a changed
+	// config within one period, and stops holding on to the old one.
+	virtual void OnTick() {};
+	virtual double tick_interval() { return 0; };
 	virtual void OnStartEvHandlers() {};
 	virtual void OnStopEvHandlers() {};
 	virtual void OnStart() {};
@@ -258,6 +283,7 @@ protected:
 private:
 
 	ev::io data_watcher;
+	ev::timer tick_timer;
 	ev::async stopper;
 
 	bool stopped = false;
@@ -282,6 +308,11 @@ private:
 
 		stopper.stop();
 		data_watcher.stop();
+	}
+
+	void on_tick()
+	{
+		OnTick();
 	}
 
 	void on_stop()
