@@ -268,7 +268,17 @@ private:
             auto result = _in.receivefrom(_ssl, _parent->expected());
             
             // if this is a failure, we are going to repeat the operation
-            if (result <= 0) return repeat(monitor, state_receiving, OpenSSL::SSL_get_error(_ssl, result));
+            if (result <= 0)
+            {
+                // find out why the read failed
+                auto error = OpenSSL::SSL_get_error(_ssl, result);
+                
+                // nothing could be read: the wake-up may come from stale entries in the error queue
+                if (error == SSL_ERROR_WANT_READ) TcpInBuffer::discarderrors(_socket);
+                
+                // repeat the operation
+                return repeat(monitor, state_receiving, error);
+            }
 
             // go process the received data
             auto *nextstate = parse(monitor, result);

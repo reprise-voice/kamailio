@@ -83,6 +83,35 @@ public:
    }
     
     /**
+     *  Drop the entries queued on the socket error queue (MSG_ERRQUEUE)
+     *
+     *  An ICMP error that arrives while the connection is being set up (e.g. "port
+     *  unreachable" for a service without endpoints, before the SYN is retried) can
+     *  stay queued after the connection is established. A non-empty error queue keeps
+     *  the socket in EPOLLERR, the event loop reports it as readable and neither read()
+     *  nor SSL_read() consume it, so the loop spins. The connection itself is fine,
+     *  hence the stale entries are dropped.
+     *  @param  socket          socket to drain
+     */
+    static void discarderrors(int socket)
+    {
+        // room for the offending packet and the sock_extended_err control message
+        char data[256], control[512];
+        struct iovec iov = { data, sizeof(data) };
+        struct msghdr msg = {};
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        
+        // dequeue until the error queue is empty
+        do
+        {
+            msg.msg_control = control;
+            msg.msg_controllen = sizeof(control);
+        }
+        while (recvmsg(socket, &msg, MSG_ERRQUEUE | MSG_DONTWAIT) >= 0);
+    }
+    
+    /**
      *  Receive data from a socket
      *  @param  socket          socket to read from
      *  @param  expected        number of bytes that the library expects
@@ -95,6 +124,9 @@ public:
         
         // check the number of bytes that are available
         if (ioctl(socket, FIONREAD, &available) != 0) return -1;
+        
+        // nothing to read: the wake-up may come from stale entries in the error queue
+        if (available == 0) discarderrors(socket);
         
         // if no bytes are available, it could mean that the connection was closed
         // by the remote client, so we do have to call read() anyway, assume a default buffer
