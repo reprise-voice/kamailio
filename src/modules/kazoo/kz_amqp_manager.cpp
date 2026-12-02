@@ -987,6 +987,9 @@ void AMQPHandler::onProperties(AMQP::TcpConnection *connection, const AMQP::Tabl
     client["information"] = "http://www.2600hz.com";
     client["capabilities"] = capabilities;
     client["info"] = info;
+    // the broker shows the connection by the node's name, the Node its
+    // messages carry
+    client["connection_name"] = node();
 
 }
 
