@@ -720,6 +720,20 @@ int GetNextSIPWorkerIndex()
 	return idx;
 }
 
+// The worker pipes are non-blocking: the write fails once a pipe is full,
+// e.g. while its worker is stuck. Nobody will ever read that delivery, so
+// it is freed here instead of leaking its shm.
+void SendToSIPWorker(int idx, kz_amqp_consumer_delivery_ptr ptr)
+{
+	if(!sip_workers[idx]->receive(ptr)) {
+		int err = errno;
+		AMQP_ERR << "dropping delivery for sip worker " << idx << " : " << strerror(err)
+				<< " : " << (ptr->routing_key ? ptr->routing_key : "")
+				<< " : " << (ptr->ci ? ptr->ci : "");
+		kz_amqp_free_consumer_delivery(ptr);
+	}
+}
+
 void fire_amqp_event(std::string category, std::string event, std::string name, std::string host, std::string zone, std::string msg = "")
 {
 	json jobj = json::object();
@@ -748,7 +762,7 @@ void fire_amqp_event(std::string category, std::string event, std::string name, 
 
 	int idx = GetNextSIPWorkerIndex();
 	AMQP_TRACE << "sending to sip worker " << idx << " : " << jobj;
-	sip_workers[idx]->receive(ptr);
+	SendToSIPWorker(idx, ptr);
 
 }
 
@@ -2183,7 +2197,7 @@ protected:
 		int idx = GetWorkerIndex(routingKey, jobj);
 		AMQP_DBG << "sending to sip worker " << idx << " : " << routingKey << " : " << event_category << " : " << event_name;
 		AMQP_TRACE << "sending to sip worker " << idx << " : " << routingKey << " : " << event_category << " : " << event_name << " : " << jobj;
-		sip_workers[idx]->receive(ptr);
+		SendToSIPWorker(idx, ptr);
 
 	}
 
@@ -2250,7 +2264,7 @@ protected:
 		int idx = GetNextWorkerIndex();
 
 		AMQP_DBG << "delivering transaction reply " << ptr->t_hash <<":" << ptr->t_label << " to sip worker " << idx;
-		sip_workers[idx]->receive(ptr);
+		SendToSIPWorker(idx, ptr);
 
 	}
 
@@ -2292,7 +2306,7 @@ protected:
 		int idx = GetNextWorkerIndex();
 
 		AMQP_DBG << "delivering relay message " << ptr->t_hash << " to sip worker " << idx;
-		sip_workers[idx]->receive(ptr);
+		SendToSIPWorker(idx, ptr);
 	}
 
 };
