@@ -1576,7 +1576,6 @@ public:
 		zone(_zone),
 		federated(_federated)
 		{
-			repair_timer.set(raw_loop);
 			repair_timer.set<AMQPWorker, &AMQPWorker::on_repair>(this);
 		};
 
@@ -1598,7 +1597,7 @@ protected:
 
 	/* everything below runs on this worker's own thread: the pipe, the
 	 * library's callbacks and the timer share its loop, so channels needs no lock */
-	ev::timer repair_timer;
+	ev::timer repair_timer{raw_loop};
 	AMQPConnection *cur_connection = nullptr;
 	AMQPHandler *cur_handler = nullptr;
 	unsigned int dropped = 0;

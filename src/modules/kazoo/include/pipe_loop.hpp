@@ -97,11 +97,17 @@ protected:
 
 private:
 
-	ev::io data_watcher;
-	ev::timer tick_timer;
-	ev::async stopper;
-	ev::sig sigint;
-	ev::sig sigterm;
+	// Bound to this worker's own loop from construction. A default-constructed
+	// ev++ watcher calls ev_default_loop(0), and the default loop's child
+	// watcher takes SIGCHLD away from kamailio's sig_usr in whichever process
+	// builds the object. The SIP workers are built in the main process
+	// (mod_child_init PROC_MAIN), so main never saw a worker die: no restart,
+	// zombies, and the deliveries for the dead worker piling up in shm.
+	ev::io data_watcher{raw_loop};
+	ev::timer tick_timer{raw_loop};
+	ev::async stopper{raw_loop};
+	ev::sig sigint{raw_loop};
+	ev::sig sigterm{raw_loop};
 
 	bool stopped = false;
 
@@ -282,9 +288,10 @@ protected:
 
 private:
 
-	ev::io data_watcher;
-	ev::timer tick_timer;
-	ev::async stopper;
+	// Own loop, never the default one: see PipeWorker.
+	ev::io data_watcher{raw_loop};
+	ev::timer tick_timer{raw_loop};
+	ev::async stopper{raw_loop};
 
 	bool stopped = false;
 
