@@ -64,6 +64,10 @@ uint16_t ConnectionImpl::add(const std::shared_ptr<ChannelImpl> &channel)
     // keep looping to find an id that is not in use
     while (true)
     {
+        // an id above the negotiated maximum is refused by the broker: a channel
+        // that was closed gave its id back, so start again from the bottom
+        if (_maxChannels > 0 && _nextFreeChannel > _maxChannels) _nextFreeChannel = 1;
+
         // is this id in use?
         if (_nextFreeChannel > 0 && _channels.find(_nextFreeChannel) == _channels.end()) break;
 

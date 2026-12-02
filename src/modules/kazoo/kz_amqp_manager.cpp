@@ -85,6 +85,8 @@ extern stat_var *kz_stat_relay_published;
 extern stat_var *kz_stat_relay_received;
 extern stat_var *kz_stat_relay_delivered;
 extern stat_var *kz_stat_relay_returned;
+extern stat_var *kz_stat_channels_closed;
+extern stat_var *kz_stat_publish_dropped;
 
 int fork_process(int child_id,char *desc,int make_sock);
 void kz_amqp_cb_ok(kz_amqp_cmd_ptr cmd);
@@ -107,6 +109,7 @@ static inline pid_t kz_gettid(void)
 #include <iomanip>
 #include <unistd.h>
 #include <thread>
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <sys/wait.h>
@@ -1134,22 +1137,49 @@ class AMQPChannel : public AMQP::TcpChannel
 
 
 public:
-	AMQPChannel(AMQPConnection *_connection, kz::Listener& _listener, consumer_callback _callback, returned_callback _returned, bool _federated) :
+	typedef std::function<void()> closed_callback;
+
+	AMQPChannel(AMQPConnection *_connection, kz::Listener& _listener, consumer_callback _callback, returned_callback _returned, bool _federated, closed_callback _closed = nullptr) :
 		AMQP::TcpChannel(_connection),
 		listener(_listener),
 		connection(_connection),
 		callback(_callback),
 		returned(_returned),
-		federated(_federated)
+		federated(_federated),
+		closed(_closed)
 	{
 
 		this->onReady([this] {
+			_open = true;
 			declare_exchanges();
 			publisher_confirms();
 			start_queues();
 		});
 
+		/* the broker closes a channel for an error on it, and a publish to an
+		 * exchange that does not exist is one. the library then sends nothing
+		 * more on that channel and does not say so. this also runs for every
+		 * channel of a connection that failed, and from inside the library, so
+		 * it only takes note: the worker replaces the channel from its timer */
+		this->onError([this](const char *message) {
+			_open = false;
+			_reason = message ? message : "";
+			if(closed) closed();
+		});
+
 	}
+
+	/* open-ok has arrived and the channel has not been closed since */
+	bool open() const { return _open && usable(); }
+
+	/* open, and with the reply queue a query names as its Server-ID */
+	bool can_reply() const { return open() && !server_id.empty(); }
+
+	/* closed, by the broker or with its connection. a channel that is still
+	 * being opened is not: the library queues what it is given until then */
+	bool failed() const { return !usable(); }
+
+	const std::string& reason() const { return _reason; }
 
 	bool publish(json_ptr EnvelopePtr)
 	{
@@ -1238,10 +1268,16 @@ public:
 
 		};
 
-		if((IsSync || IsTransaction) && !hasServer) {
+		if((IsSync || IsTransaction) && (!hasServer || !usable())) {
 			AMQP_DBG << "not ready for channel publish " << exchange << "(" << routing << ") " << payload["Event-Category"] << ":" << payload["Event-Name"] << " " << payload["Msg-ID"];
         	AMQPMessage m(envelope, body, 412, std::string("listener not ready"), exchange, routing, id());
         	returned(m, 412, "listener not ready");
+		} else if(!usable()) {
+			/* nothing is waiting on this one, so there is nobody to tell but the
+			 * counter and the worker's log */
+			AMQP_DBG << "channel closed, dropping publish " << exchange << "(" << routing << ") " << payload["Event-Category"] << ":" << payload["Event-Name"] << " " << payload["Msg-ID"];
+			kz_mt_update_stat(kz_stat_publish_dropped, 1);
+			return false;
 		} else {
 	        AMQP_DBG << "channel publish " << exchange << "(" << routing << ") " << payload["Event-Category"] << ":" << payload["Event-Name"] << " " << payload["Msg-ID"];
 			AMQP::Channel::publish(exchange, routing, envelope, flags).onReturned(cb_return);
@@ -1265,6 +1301,9 @@ protected:
 	consumer_callback callback;
 	returned_callback returned;
 	bool federated;
+	closed_callback closed;
+	bool _open = false;
+	std::string _reason;
 	std::string _consumerTag;
 
 	void declare_exchanges()
@@ -1527,6 +1566,8 @@ public:
 		zone(_zone),
 		federated(_federated)
 		{
+			repair_timer.set(raw_loop);
+			repair_timer.set<AMQPWorker, &AMQPWorker::on_repair>(this);
 		};
 
 	virtual void start()
@@ -1545,11 +1586,115 @@ protected:
 	std::string zone;
 	bool federated;
 
+	/* everything below runs on this worker's own thread: the pipe, the
+	 * library's callbacks and the timer share its loop, so channels needs no lock */
+	ev::timer repair_timer;
+	AMQPConnection *cur_connection = nullptr;
+	AMQPHandler *cur_handler = nullptr;
+	unsigned int dropped = 0;
+	std::chrono::steady_clock::time_point dropped_logged;
+
+	/* seconds from a channel closing to its replacement, and between looks at
+	 * a connection that is not ready to take one */
+	static constexpr double REPAIR_DELAY = 0.05;
+	static constexpr double REPAIR_RETRY = 1.0;
+
+	AMQPChannel* new_channel(AMQPConnection *c)
+	{
+		return new AMQPChannel(c, listener, callback, returned, federated, [this] { channel_closed(); });
+	}
+
+	void channel_closed()
+	{
+		if(!repair_timer.is_active()) {
+			repair_timer.start(REPAIR_DELAY, 0.);
+		}
+	}
+
+	/* replace the channels the broker closed. a connection that failed takes
+	 * all its channels with it, and run_thread builds those again */
+	void on_repair()
+	{
+		if(cur_connection == nullptr || cur_handler == nullptr || cur_handler->hasError() || was_stopped()) {
+			return;
+		}
+		if(cur_connection->closed() || !cur_connection->usable()) {
+			return;
+		}
+		if(!cur_connection->ready()) {
+			repair_timer.start(REPAIR_RETRY, 0.);
+			return;
+		}
+
+		/* every closed channel goes before any new one is made: a channel gives
+		 * its id back as it is destroyed, and a new one may have taken that id */
+		std::vector<size_t> slots;
+		for(size_t i = 0; i < channels.size(); i++) {
+			AMQPChannel *old = channels[i];
+			if(!old->failed()) {
+				continue;
+			}
+			AMQP_WARN << "listener " << listener.name << " in zone " << zone << ": channel " << old->id()
+			          << " to " << cur_connection->endpoint() << " was closed"
+			          << (old->reason().empty() ? "" : ": ") << old->reason() << ". replacing it";
+			kz_mt_update_stat(kz_stat_channels_closed, 1);
+			delete old;
+			channels[i] = nullptr;
+			slots.push_back(i);
+		}
+
+		try {
+			for(size_t i : slots) {
+				channels[i] = new_channel(cur_connection);
+			}
+		} catch(const std::exception &e) {
+			AMQP_ERR << "listener " << listener.name << " in zone " << zone << ": no new channel to "
+			         << cur_connection->endpoint() << ": " << e.what() << ". reconnecting";
+			channels.erase(std::remove(channels.begin(), channels.end(), nullptr), channels.end());
+			cur_connection->setError("could not replace a closed channel");
+			return;
+		}
+
+		if(dropped > 0) {
+			AMQP_WARN << "listener " << listener.name << " in zone " << zone << ": dropped " << dropped
+			          << " publish(es) while no channel was open";
+			dropped = 0;
+		}
+	}
+
+	/* the channel at idx if it can take this publish, else the next that can.
+	 * one still being opened is second choice, and what a publish got before
+	 * there was any other: the library queues for it until it opens */
+	AMQPChannel* select(size_t idx, bool needs_reply)
+	{
+		size_t count = channels.size();
+		AMQPChannel *opening = nullptr;
+		for(size_t n = 0; n < count; n++) {
+			AMQPChannel *c = channels[(idx + n) % count];
+			if(needs_reply ? c->can_reply() : c->open()) {
+				return c;
+			}
+			if(opening == nullptr && !c->failed()) {
+				opening = c;
+			}
+		}
+		return opening != nullptr ? opening : channels[idx];
+	}
+
 	virtual void OnData(json_ptr Evt)
 	{
 
 		json& jobj = *Evt;
 
+		if(channels.empty()) {
+			AMQP_ERR << "listener " << listener.name << " in zone " << zone << ": no channel to publish " << jobj["exchange"] << " - " << jobj["routing-key"];
+			delete Evt;
+			return;
+		}
+
+		if(cur_channel >= channels.size()) {
+			cur_channel = 0;
+		}
 		int idx = cur_channel;
 		if(jobj.find("AMQP-Hash") != jobj.end()) {
 			std::string hash = jobj["AMQP-Hash"].get<std::string>();
@@ -1560,11 +1705,25 @@ protected:
 				cur_channel = 0;
 			}
 		}
-		auto channel = channels[idx];
+		bool needs_reply = jobj.find("is-async-call") != jobj.end() || jobj.find("is-sync-call") != jobj.end();
+		auto channel = select(idx, needs_reply);
 
 		AMQP_DBG << "publishing to " << jobj["exchange"] << " - " << jobj["routing-key"];
 
-		channel->publish(Evt);
+		if(!channel->publish(Evt) && channel->failed()) {
+			/* every channel of this connection is closed. say so, but not once a publish */
+			dropped++;
+			auto now = std::chrono::steady_clock::now();
+			if(now - dropped_logged >= std::chrono::seconds(5)) {
+				AMQP_WARN << "listener " << listener.name << " in zone " << zone << ": dropped " << dropped
+				          << " publish(es), no channel is open";
+				dropped = 0;
+				dropped_logged = now;
+			}
+		}
+		if(channel->failed()) {
+			channel_closed();
+		}
 		delete Evt;
 	}
 
@@ -1576,12 +1735,13 @@ protected:
 			AMQPHandler handler(raw_loop);
 			const kz::ConnectionInfo& info = connections[idx];
 			AMQPConnection c(&handler, info, listener.name);
+			cur_connection = &c;
+			cur_handler = &handler;
 
 			AMQP_DBG << "starting worker loop with " << listener.num_channels << " channel in thread " << kz_gettid() << " on " << my_pid();
 
 			for (auto i = 0; i < listener.num_channels; i++) {
-				auto channel = new AMQPChannel(&c, listener, callback, returned, federated);
-				channels.push_back(channel);
+				channels.push_back(new_channel(&c));
 			};
 
 			run_loop();
@@ -1592,6 +1752,10 @@ protected:
 				delete iter;
 			}
 			channels.clear();
+
+			repair_timer.stop();
+			cur_connection = nullptr;
+			cur_handler = nullptr;
 
 			if(!c.closed()) c.close();
 

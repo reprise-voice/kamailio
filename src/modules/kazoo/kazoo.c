@@ -86,6 +86,8 @@ static int  mod_child_init(int rank);
 static int fire_init_event(int rank);
 static void mod_destroy(void);
 
+stat_var *kz_stat_channels_closed;
+stat_var *kz_stat_publish_dropped;
 stat_var *kz_stat_event_delivered;
 stat_var *kz_stat_event_received;
 stat_var *kz_stat_messages_received;
@@ -438,6 +440,8 @@ stat_export_t mod_stats[] = {
 	{"relay-received",       STAT_NO_RESET, &kz_stat_relay_received},
 	{"relay-delivered",       STAT_NO_RESET, &kz_stat_relay_delivered},
 	{"relay-returned",       STAT_NO_RESET, &kz_stat_relay_returned},
+	{"channels-closed",       STAT_NO_RESET, &kz_stat_channels_closed},
+	{"publish-dropped",       STAT_NO_RESET, &kz_stat_publish_dropped},
 	{0, 0, 0}
 };
 
