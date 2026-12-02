@@ -38,6 +38,7 @@ extern "C" {
 
 #include <stdint.h>
 #include <unistd.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/types.h> // TODO is this needed
 
@@ -2303,6 +2304,12 @@ protected:
 	json last_nodes_payload;
 	bool has_last_nodes_payload;
 
+	// The Manager catches SIGTERM through libev so OnTerminate() runs on
+	// core.kill and publishes the final "Expires: 0" to the nodes exchange
+	// Safe here — the Manager loop never
+	// enters tm/timer critical sections, unlike the SIP workers.
+	virtual bool handle_term_signals() override { return true; }
+
 	virtual void OnTerminate(int signal)
 	{
 		using namespace std::chrono;
@@ -2751,6 +2758,9 @@ extern "C" void kz_amqp_manager_proc(int cmd_pipes[2])
 
 	using namespace kz;
 
+	// die if the parent (main) goes away without reaping us.
+	prctl(PR_SET_PDEATHSIG, SIGKILL);
+
 	AMQP_DBG << "starting amqp manager " << my_pid();
 
 	server_uuid = uuids::to_string(uuids::uuid_system_generator{}());
@@ -2785,6 +2795,9 @@ extern "C" void kz_amqp_manager_proc(int cmd_pipes[2])
 
 void kz_amqp_worker_proc(kz::SIPWorker* worker)
 {
+	// die if the parent (main) goes away without reaping us — belt-and-braces
+	// against the orphaned-worker case that no core.kill SIGKILL sweep reaches.
+	prctl(PR_SET_PDEATHSIG, SIGKILL);
 	AMQP_DBG << "starting amqp sip worker " << my_pid();
 	worker->start();
 	AMQP_DBG << "stopping amqp sip worker " << my_pid();

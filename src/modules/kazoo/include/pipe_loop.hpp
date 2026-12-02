@@ -72,6 +72,11 @@ protected:
 	virtual void OnStopEvHandlers() {};
 	virtual void OnStart() {};
 	virtual void OnStop() {};
+	// Opt-in to catching SIGTERM/SIGINT through libev (deferred to the next
+	// loop iteration). Default false: the process keeps kamailio's sig_usr,
+	// which _exit(0)s synchronously — required for workers whose callbacks
+	// can block on shared tm/timer locks. See start_ev_handlers().
+	virtual bool handle_term_signals() { return false; }
 
 	T Read()
 	{
@@ -89,7 +94,6 @@ private:
 	ev::io data_watcher;
 	ev::async stopper;
 	ev::sig sigint;
-	ev::sig sigkill;
 	ev::sig sigterm;
 
 	bool stopped = false;
@@ -105,17 +109,26 @@ private:
 		data_watcher.set<PipeWorker, &PipeWorker::on_data>(this);
 		data_watcher.start();
 
-		sigint.set<PipeWorker, &PipeWorker::on_terminate_signal>(this);
-		sigkill.set<PipeWorker, &PipeWorker::on_terminate_signal>(this);
-		sigterm.set<PipeWorker, &PipeWorker::on_terminate_signal>(this);
+		// Graceful terminate via libev is OPT-IN (handle_term_signals()).
+		// ev::sig defers the reaction to the next loop iteration — unsafe
+		// for workers whose callbacks can block inside a delivery
+		// (t_continue on the shared tm/timer locks): those must die
+		// synchronously through kamailio's sig_usr like every other child,
+		// or a core.kill teardown may leave them spinning on an orphaned
+		// fastlock. The Manager opts in: its loop never touches tm and it
+		// must publish the final "Expires: 0" to the nodes exchange on exit
+		// (FreeSWITCH benefits from that goodbye). A SIGKILL watcher can never
+		// fire — dropped.
+		if (handle_term_signals()) {
+			sigint.set<PipeWorker, &PipeWorker::on_terminate_signal>(this);
+			sigterm.set<PipeWorker, &PipeWorker::on_terminate_signal>(this);
 
-		sigint.set(raw_loop);
-		sigkill.set(raw_loop);
-		sigterm.set(raw_loop);
+			sigint.set(raw_loop);
+			sigterm.set(raw_loop);
 
-	   	sigkill.start(SIGKILL);
-		sigint.start(SIGINT);
-	   	sigterm.start(SIGTERM);
+			sigint.start(SIGINT);
+			sigterm.start(SIGTERM);
+		}
 
 		OnStartEvHandlers();
 	}
@@ -128,7 +141,6 @@ private:
 		data_watcher.stop();
 		sigint.stop();
 		sigterm.stop();
-		sigkill.stop();
 	}
 
 	void on_stop()
