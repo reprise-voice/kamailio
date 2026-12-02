@@ -112,6 +112,7 @@ static inline pid_t kz_gettid(void)
 #include <thread>
 #include <algorithm>
 #include <chrono>
+#include <deque>
 #include <memory>
 #include <sys/wait.h>
 #include <type_traits>
@@ -1166,21 +1167,25 @@ class AMQPChannel : public AMQP::TcpChannel
 public:
 	typedef std::function<void()> closed_callback;
 
-	AMQPChannel(AMQPConnection *_connection, kz::Listener& _listener, consumer_callback _callback, returned_callback _returned, bool _federated, closed_callback _closed = nullptr) :
+	AMQPChannel(AMQPConnection *_connection, kz::Listener& _listener, consumer_callback _callback, returned_callback _returned, bool _federated, closed_callback _closed = nullptr, closed_callback _opened = nullptr) :
 		AMQP::TcpChannel(_connection),
 		listener(_listener),
 		connection(_connection),
 		callback(_callback),
 		returned(_returned),
 		federated(_federated),
-		closed(_closed)
+		closed(_closed),
+		opened(_opened)
 	{
 
 		this->onReady([this] {
-			_open = true;
+			/* the first step is the set-up as a whole, so that a listener
+			 * with nothing to declare is open here */
+			setup_step();
 			declare_exchanges();
 			publisher_confirms();
 			start_queues();
+			setup_done();
 		});
 
 		/* the broker closes a channel for an error on it, and a publish to an
@@ -1196,19 +1201,33 @@ public:
 
 	}
 
-	/* open-ok has arrived and the channel has not been closed since */
+	/* everything the channel declares, binds and consumes has been confirmed,
+	 * and it has not been closed since. until then each of those steps is
+	 * waiting on the broker, and an error on the channel fails the step, which
+	 * resets the connection: a publish that may be refused must not go there */
 	bool open() const { return _open && usable(); }
 
 	/* open, and with the reply queue a query names as its Server-ID */
 	bool can_reply() const { return open() && !server_id.empty(); }
 
-	/* closed, by the broker or with its connection. a channel that is still
-	 * being opened is not: the library queues what it is given until then */
+	/* closed, by the broker or with its connection */
 	bool failed() const { return !usable(); }
+
+	/* neither: it will be open once the broker has confirmed its set-up */
+	bool setting_up() const { return !_open && usable(); }
+
+	/* it was open at some time */
+	bool opened_once() const { return _opened_once; }
+
+	/* made for a channel the broker closed, on a connection that had
+	 * finished its own set-up: see setup_failed() */
+	void replacement(bool r) { _replacement = r; }
 
 	const std::string& reason() const { return _reason; }
 
-	bool publish(json_ptr EnvelopePtr)
+	/* refuse is for a publish no channel can take: it gets what a closed
+	 * channel would give it, a 412 for a query and a counted drop otherwise */
+	bool publish(json_ptr EnvelopePtr, bool refuse = false)
 	{
 		if(!EnvelopePtr) {
 			AMQP_ERR << "no data to publish";
@@ -1295,14 +1314,14 @@ public:
 
 		};
 
-		if((IsSync || IsTransaction) && (!hasServer || !usable())) {
+		if((IsSync || IsTransaction) && (refuse || !hasServer || !usable())) {
 			AMQP_DBG << "not ready for channel publish " << exchange << "(" << routing << ") " << payload["Event-Category"] << ":" << payload["Event-Name"] << " " << payload["Msg-ID"];
         	AMQPMessage m(envelope, body, 412, std::string("listener not ready"), exchange, routing, id());
         	returned(m, 412, "listener not ready");
-		} else if(!usable()) {
+		} else if(refuse || !usable()) {
 			/* nothing is waiting on this one, so there is nobody to tell but the
 			 * counter and the worker's log */
-			AMQP_DBG << "channel closed, dropping publish " << exchange << "(" << routing << ") " << payload["Event-Category"] << ":" << payload["Event-Name"] << " " << payload["Msg-ID"];
+			AMQP_DBG << "no open channel, dropping publish " << exchange << "(" << routing << ") " << payload["Event-Category"] << ":" << payload["Event-Name"] << " " << payload["Msg-ID"];
 			kz_mt_update_stat(kz_stat_publish_dropped, 1);
 			return false;
 		} else {
@@ -1329,9 +1348,40 @@ protected:
 	returned_callback returned;
 	bool federated;
 	closed_callback closed;
+	closed_callback opened;
 	bool _open = false;
+	bool _opened_once = false;
+	bool _replacement = false;
+	unsigned int _setup = 0;
 	std::string _reason;
 	std::string _consumerTag;
+
+	/* one for each declare, bind, consume or confirm-select sent, and done
+	 * when the broker has confirmed it */
+	void setup_step() { _setup++; }
+	void setup_done()
+	{
+		if(_setup > 0 && --_setup == 0) {
+			_open = usable();
+			if(_open) {
+				_opened_once = true;
+				if(opened) opened();
+			}
+		}
+	}
+
+	/* a step of the set-up failed. for a connection's first channels that is
+	 * the connection's failure, as it always was. a replacement fails alone:
+	 * its connection has done this set-up before, so the cause is more
+	 * likely passing than the connection's. the channel's onError has it
+	 * replaced, and the worker gives the connection up if replacements keep
+	 * failing */
+	void setup_failed(const char *msg)
+	{
+		if(!_replacement) {
+			connection->setError(msg);
+		}
+	}
 
 	void declare_exchanges()
 	{
@@ -1344,6 +1394,7 @@ protected:
 		// a name may carry ${...} placeholders (see expand()): ${Server-UUID}
 		// is this instance's id, the one it publishes with
 		std::string xname = expand(exchange.name);
+		setup_step();
 		declareExchange(xname, exchange.amqp_type, exchange.options, exchange.arguments)
 				.onSuccess([this, exchange, xname] {
 					AMQP_DBG << "exchange " << xname << " declared as " << exchange.type;
@@ -1354,20 +1405,25 @@ protected:
 						std::string bname = expand(binding.exchange().name);
 						for(auto& rk : binding.routing()) {
 							std::string rkey = expand(rk, true);
+							setup_step();
 							bindExchange(bname, xname, rkey, binding.arguments())
-								.onSuccess([xname, bname, rkey] {
+								.onSuccess([this, xname, bname, rkey] {
 									AMQP_DBG << "exchange " << xname << " bound to exchange " << bname << " with routing key " << rkey;
+									setup_done();
 								})
 								.onError([this, xname, bname, rkey](const char *msg) {
 									AMQP_ERR << "error binding exchange " << xname << " to exchange " << bname << " with routing key " << rkey;
-									connection->setError(msg);
+									setup_failed(msg);
 								});
 						}
 					}
+					setup_done();
 				})
 				.onError([this, exchange, xname](const char *msg) {
 					AMQP_ERR << "error declaring exchange " << xname << " - " << msg;
-					if(exchange.delete_on_error) {
+					/* not for a replacement: its connection has declared this
+					 * exchange before, so the declaration is not what failed */
+					if(exchange.delete_on_error && !_replacement) {
 						// the thread may outlive this channel: it gets the name
 						// already expanded, never this channel's expand
 						kz::Exchange expanded = exchange;
@@ -1375,7 +1431,7 @@ protected:
 				        std::thread t(&AMQPChannel::deleteExchange, this, connection->name(), connection->info(), expanded);
 				        t.detach();
 					}
-					connection->setError(msg);
+					setup_failed(msg);
 				});
 	}
 
@@ -1438,15 +1494,17 @@ protected:
 		if((!federated) || HasFederatedBindings(queue)) {
 			std::string name = expand(queue.name);
 			AMQP_DBG << "queue '" << name << "' being declared with flags " << queue.options;
+			setup_step();
 			declareQueue(name, queue.options, queue.arguments)
 				.onSuccess([this, queue](const std::string &name, uint32_t messagecount, uint32_t consumercount) {
 					AMQP_DBG << "queue " << name << " declared";
 					bind_queue(queue, name);
 					start_consumer(queue, name);
+					setup_done();
 			 	 })
 				.onError([this, name](const char *msg) {
 					AMQP_ERR << "error declaring queue '" << name << "' - " << msg;
-					connection->setError(msg);
+					setup_failed(msg);
 				});
 		}
 	}
@@ -1466,13 +1524,15 @@ protected:
 					if(routing.empty() && binding.exchange().amqp_type == AMQP::ExchangeType::direct) {
 						routing = server_id;
 					}
+					setup_step();
 					bindQueue(xname, name, routing, binding.arguments())
-					    .onSuccess([name, xname, routing] {
+					    .onSuccess([this, name, xname, routing] {
 						    AMQP_DBG << "queue " << name << " bound to exchange " << xname << " with routing key " << routing;
+						    setup_done();
 					    })
 						.onError([this, name, xname, routing](const char *msg) {
 							AMQP_ERR << "error binding queue " << name << " to exchange " << xname << " with routing key " << routing;
-							connection->setError(msg);
+							setup_failed(msg);
 						});
 				}
 			}
@@ -1485,12 +1545,13 @@ protected:
 	    auto startCb = [name, this](const std::string &consumertag) {
 	    	_consumerTag = consumertag;
 	       AMQP_DBG << "consumer started in queue " << name << " with tag " << consumertag;
+	       setup_done();
 	    };
 
 	    // callback function that is called when the consume operation failed
 	    auto errorCb = [name, this](const char *msg) {
 	    	AMQP_DBG << "error starting consumer for queue " << name << " - " << msg;
-			connection->setError(msg);
+			setup_failed(msg);
 	    };
 
 	    // callback operation when a message was received
@@ -1521,6 +1582,7 @@ protected:
 	        setQos(queue.consume.qos.prefetch_count, queue.consume.qos.is_shared);
 	    }
 
+	    setup_step();
 	    consume(name, queue.consume.options, queue.consume.arguments)
 			.onConsuming(startCb)
 			.onMessage(messageCb)
@@ -1547,7 +1609,13 @@ protected:
 		AMQP::Table t;
 		t["Node"] = std::string(dbk_node_name.s, dbk_node_name.len);
 		t["Process"] = strformat("%i", process_no);
-		t["Channel-ID"] = strformat("%i", id());
+		/* a replacement's id carries its thread's. the listener's connections
+		 * number their channels alike and so share the auto-delete queues
+		 * named after them, which holds while nobody joins such a queue as
+		 * its last holder leaves it. a replacement does join late, and a
+		 * broker can confirm its consumer on a queue that is going: that
+		 * channel then gets no reply and nothing says so. its queue is its own */
+		t["Channel-ID"] = _replacement ? strformat("%i.%i", kz_gettid(), id()) : strformat("%i", id());
 		t["Thread-ID"] = strformat("%i", kz_gettid());
 		t["Process-PID"] = strformat("%i", my_pid());
 		t["Listener-Name"] = listener.name;
@@ -1567,7 +1635,9 @@ protected:
 	void publisher_confirms()
 	{
         if(listener.publisher_confirms) {
+        	setup_step();
         	confirmSelect().onSuccess([&]() {
+        		setup_done();
         	}).onAck([&](uint64_t deliveryTag, bool multiple) {
 				AMQP_DBG << "ack received publishing" << deliveryTag;
 
@@ -1613,6 +1683,7 @@ public:
 		federated(_federated)
 		{
 			repair_timer.set<AMQPWorker, &AMQPWorker::on_repair>(this);
+			flush_timer.set<AMQPWorker, &AMQPWorker::on_flush>(this);
 		};
 
 	virtual void start()
@@ -1634,25 +1705,60 @@ protected:
 	/* everything below runs on this worker's own thread: the pipe, the
 	 * library's callbacks and the timer share its loop, so channels needs no lock */
 	ev::timer repair_timer{raw_loop};
+	ev::timer flush_timer{raw_loop};
 	AMQPConnection *cur_connection = nullptr;
 	AMQPHandler *cur_handler = nullptr;
 	unsigned int dropped = 0;
 	std::chrono::steady_clock::time_point dropped_logged;
+	std::chrono::steady_clock::time_point repaired;
 
-	/* seconds from a channel closing to its replacement, and between looks at
-	 * a connection that is not ready to take one */
+	/* publishes that came while no channel was open and one was being set
+	 * up. they go out when it is open. the pipe holds about this many while
+	 * a connection is down, and past it a publish is refused */
+	std::deque<json_ptr> waiting;
+	static constexpr size_t WAITING_MAX = 8192;
+
+	/* seconds from a channel closing to its replacement. the longer one is
+	 * for a connection that is not ready to take a channel, and for channels
+	 * that close again within a second of the last replacement: whatever
+	 * closes them is still going on, and replacing them at once only feeds it */
 	static constexpr double REPAIR_DELAY = 0.05;
 	static constexpr double REPAIR_RETRY = 1.0;
 
+	/* repairs in a row that found only channels which never opened. past
+	 * this many the connection is reset, which also moves a listener with a
+	 * second broker on to it */
+	unsigned int failed_repairs = 0;
+	static constexpr unsigned int REPAIR_GIVE_UP = 5;
+
 	AMQPChannel* new_channel(AMQPConnection *c)
 	{
-		return new AMQPChannel(c, listener, callback, returned, federated, [this] { channel_closed(); });
+		return new AMQPChannel(c, listener, callback, returned, federated,
+				[this] { channel_closed(); }, [this] { channel_opened(); });
+	}
+
+	/* called from inside the library, so it only starts the timer */
+	void channel_opened()
+	{
+		failed_repairs = 0;
+		if(!waiting.empty() && !flush_timer.is_active()) {
+			flush_timer.start(0., 0.);
+		}
+	}
+
+	void on_flush()
+	{
+		while(!waiting.empty() && !channels.empty() && send(waiting.front(), false)) {
+			delete waiting.front();
+			waiting.pop_front();
+		}
 	}
 
 	void channel_closed()
 	{
 		if(!repair_timer.is_active()) {
-			repair_timer.start(REPAIR_DELAY, 0.);
+			bool again = std::chrono::steady_clock::now() - repaired < std::chrono::seconds(1);
+			repair_timer.start(again ? REPAIR_RETRY : REPAIR_DELAY, 0.);
 		}
 	}
 
@@ -1674,23 +1780,53 @@ protected:
 		/* every closed channel goes before any new one is made: a channel gives
 		 * its id back as it is destroyed, and a new one may have taken that id */
 		std::vector<size_t> slots;
+		uint16_t first_id = 0;
+		std::string first_reason;
+		bool opened_once = false;
 		for(size_t i = 0; i < channels.size(); i++) {
 			AMQPChannel *old = channels[i];
 			if(!old->failed()) {
 				continue;
 			}
-			AMQP_WARN << "listener " << listener.name << " in zone " << zone << ": channel " << old->id()
-			          << " to " << cur_connection->endpoint() << " was closed"
-			          << (old->reason().empty() ? "" : ": ") << old->reason() << ". replacing it";
+			opened_once = opened_once || old->opened_once();
+			if(slots.empty()) {
+				first_id = old->id();
+				first_reason = old->reason();
+			}
 			kz_mt_update_stat(kz_stat_channels_closed, 1);
 			delete old;
 			channels[i] = nullptr;
 			slots.push_back(i);
 		}
+		if(slots.empty()) {
+			return;
+		}
+
+		/* one line for the pass, however many channels it replaces */
+		if(slots.size() == 1) {
+			AMQP_WARN << "listener " << listener.name << " in zone " << zone << ": channel " << first_id
+			          << " to " << cur_connection->endpoint() << " was closed"
+			          << (first_reason.empty() ? "" : ": ") << first_reason << ". replacing it";
+		} else {
+			AMQP_WARN << "listener " << listener.name << " in zone " << zone << ": " << slots.size()
+			          << " channels to " << cur_connection->endpoint() << " were closed, channel " << first_id << " first"
+			          << (first_reason.empty() ? "" : ": ") << first_reason << ". replacing them";
+		}
+		repaired = std::chrono::steady_clock::now();
+
+		failed_repairs = opened_once ? 0 : failed_repairs + 1;
+		if(failed_repairs >= REPAIR_GIVE_UP) {
+			AMQP_ERR << "listener " << listener.name << " in zone " << zone << ": replacement channels to "
+			         << cur_connection->endpoint() << " keep failing their set-up. reconnecting";
+			channels.erase(std::remove(channels.begin(), channels.end(), nullptr), channels.end());
+			cur_connection->setError("replacement channels keep failing their set-up");
+			return;
+		}
 
 		try {
 			for(size_t i : slots) {
 				channels[i] = new_channel(cur_connection);
+				channels[i]->replacement(true);
 			}
 		} catch(const std::exception &e) {
 			AMQP_ERR << "listener " << listener.name << " in zone " << zone << ": no new channel to "
@@ -1708,34 +1844,44 @@ protected:
 	}
 
 	/* the channel at idx if it can take this publish, else the next that can.
-	 * one still being opened is second choice, and what a publish got before
-	 * there was any other: the library queues for it until it opens */
+	 * with none that can: nullptr while one is being set up, for the publish
+	 * to wait for it, else the channel at idx, which refuses it. a channel in
+	 * set-up is never given a publish: one the broker refuses there fails the
+	 * set-up, and that resets the connection */
 	AMQPChannel* select(size_t idx, bool needs_reply)
 	{
 		size_t count = channels.size();
-		AMQPChannel *opening = nullptr;
+		bool pending = false;
 		for(size_t n = 0; n < count; n++) {
 			AMQPChannel *c = channels[(idx + n) % count];
 			if(needs_reply ? c->can_reply() : c->open()) {
 				return c;
 			}
-			if(opening == nullptr && !c->failed()) {
-				opening = c;
+			if(c->setting_up()) {
+				pending = true;
 			}
 		}
-		return opening != nullptr ? opening : channels[idx];
+		return pending ? nullptr : channels[idx];
 	}
 
-	virtual void OnData(json_ptr Evt)
+	void count_dropped()
 	{
-
-		json& jobj = *Evt;
-
-		if(channels.empty()) {
-			AMQP_ERR << "listener " << listener.name << " in zone " << zone << ": no channel to publish " << jobj["exchange"] << " - " << jobj["routing-key"];
-			delete Evt;
-			return;
+		/* say so, but not once a publish */
+		dropped++;
+		auto now = std::chrono::steady_clock::now();
+		if(now - dropped_logged >= std::chrono::seconds(5)) {
+			AMQP_WARN << "listener " << listener.name << " in zone " << zone << ": dropped " << dropped
+			          << " publish(es), no channel is open";
+			dropped = 0;
+			dropped_logged = now;
 		}
+	}
+
+	/* false when the publish has to wait for a channel. with refuse it does
+	 * not wait: it is turned away as if every channel were closed */
+	bool send(json_ptr Evt, bool refuse)
+	{
+		json& jobj = *Evt;
 
 		if(cur_channel >= channels.size()) {
 			cur_channel = 0;
@@ -1752,23 +1898,50 @@ protected:
 		}
 		bool needs_reply = jobj.find("is-async-call") != jobj.end() || jobj.find("is-sync-call") != jobj.end();
 		auto channel = select(idx, needs_reply);
+		if(channel == nullptr) {
+			if(!refuse) {
+				return false;
+			}
+			channel = channels[idx];
+		} else {
+			refuse = false;
+		}
 
 		AMQP_DBG << "publishing to " << jobj["exchange"] << " - " << jobj["routing-key"];
 
-		if(!channel->publish(Evt) && channel->failed()) {
-			/* every channel of this connection is closed. say so, but not once a publish */
-			dropped++;
-			auto now = std::chrono::steady_clock::now();
-			if(now - dropped_logged >= std::chrono::seconds(5)) {
-				AMQP_WARN << "listener " << listener.name << " in zone " << zone << ": dropped " << dropped
-				          << " publish(es), no channel is open";
-				dropped = 0;
-				dropped_logged = now;
-			}
+		if(!channel->publish(Evt, refuse) && (refuse || channel->failed())) {
+			count_dropped();
 		}
 		if(channel->failed()) {
 			channel_closed();
 		}
+		return true;
+	}
+
+	virtual void OnData(json_ptr Evt)
+	{
+
+		json& jobj = *Evt;
+
+		if(channels.empty()) {
+			AMQP_ERR << "listener " << listener.name << " in zone " << zone << ": no channel to publish " << jobj["exchange"] << " - " << jobj["routing-key"];
+			delete Evt;
+			return;
+		}
+
+		/* in the order they came: nothing overtakes a publish that waits */
+		if(!waiting.empty()) {
+			on_flush();
+		}
+		if(waiting.empty() && send(Evt, false)) {
+			delete Evt;
+			return;
+		}
+		if(waiting.size() < WAITING_MAX) {
+			waiting.push_back(Evt);
+			return;
+		}
+		send(Evt, true);
 		delete Evt;
 	}
 
@@ -1799,12 +1972,25 @@ protected:
 			channels.clear();
 
 			repair_timer.stop();
+			flush_timer.stop();
+			failed_repairs = 0;
 			cur_connection = nullptr;
 			cur_handler = nullptr;
+
+			/* not left for a repair on some later connection to report */
+			if(dropped > 0) {
+				AMQP_WARN << "listener " << listener.name << " in zone " << zone << ": dropped " << dropped
+				          << " publish(es) while no channel was open";
+				dropped = 0;
+			}
 
 			if(!c.closed()) c.close();
 
 			if (!handler.hasError() || was_stopped()) {
+				for(auto evt : waiting) {
+					delete evt;
+				}
+				waiting.clear();
 				break;
 			}
 
