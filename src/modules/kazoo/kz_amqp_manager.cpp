@@ -1341,30 +1341,38 @@ protected:
 
 	void declare_exchange(const kz::Exchange& exchange)
 	{
-		declareExchange(exchange.name, exchange.amqp_type, exchange.options, exchange.arguments)
-				.onSuccess([this, exchange] {
-					AMQP_DBG << "exchange " << exchange.name << " declared as " << exchange.type;
+		// a name may carry ${...} placeholders (see expand()): ${Server-UUID}
+		// is this instance's id, the one it publishes with
+		std::string xname = expand(exchange.name);
+		declareExchange(xname, exchange.amqp_type, exchange.options, exchange.arguments)
+				.onSuccess([this, exchange, xname] {
+					AMQP_DBG << "exchange " << xname << " declared as " << exchange.type;
 
 					for(auto& exc : exchange.bindings.map()) {
 						const kz::ExchangeBinding& binding = exc.second;
 						declare_exchange(binding.exchange());
+						std::string bname = expand(binding.exchange().name);
 						for(auto& rk : binding.routing()) {
 							std::string rkey = expand(rk, true);
-							bindExchange(binding.exchange().name, exchange.name, rkey, binding.arguments())
-								.onSuccess([exchange, binding, rkey] {
-									AMQP_DBG << "exchange " << exchange.name << " bound to exchange " << binding.exchange().name << " with routing key " << rkey;
+							bindExchange(bname, xname, rkey, binding.arguments())
+								.onSuccess([xname, bname, rkey] {
+									AMQP_DBG << "exchange " << xname << " bound to exchange " << bname << " with routing key " << rkey;
 								})
-								.onError([this, exchange, binding, rkey](const char *msg) {
-									AMQP_ERR << "error binding exchange " << exchange.name << " to exchange " << binding.exchange().name << " with routing key " << rkey;
+								.onError([this, xname, bname, rkey](const char *msg) {
+									AMQP_ERR << "error binding exchange " << xname << " to exchange " << bname << " with routing key " << rkey;
 									connection->setError(msg);
 								});
 						}
 					}
 				})
-				.onError([this, exchange](const char *msg) {
-					AMQP_ERR << "error declaring exchange " << exchange.name << " - " << msg;
+				.onError([this, exchange, xname](const char *msg) {
+					AMQP_ERR << "error declaring exchange " << xname << " - " << msg;
 					if(exchange.delete_on_error) {
-				        std::thread t(&AMQPChannel::deleteExchange, this, connection->name(), connection->info(), exchange);
+						// the thread may outlive this channel: it gets the name
+						// already expanded, never this channel's expand
+						kz::Exchange expanded = exchange;
+						expanded.name = xname;
+				        std::thread t(&AMQPChannel::deleteExchange, this, connection->name(), connection->info(), expanded);
 				        t.detach();
 					}
 					connection->setError(msg);
@@ -1452,17 +1460,18 @@ protected:
 				if(binding.exchange().amqp_type == AMQP::ExchangeType::direct) {
 					server_id = name;
 				}
+				std::string xname = expand(binding.exchange().name);
 				for(auto& rk : binding.routing()) {
 					std::string routing = expand(rk, true);
 					if(routing.empty() && binding.exchange().amqp_type == AMQP::ExchangeType::direct) {
 						routing = server_id;
 					}
-					bindQueue(binding.exchange().name, name, routing, binding.arguments())
-					    .onSuccess([queue, name, binding, routing] {
-						    AMQP_DBG << "queue " << name << " bound to exchange " << binding.exchange().name << " with routing key " << routing;
+					bindQueue(xname, name, routing, binding.arguments())
+					    .onSuccess([name, xname, routing] {
+						    AMQP_DBG << "queue " << name << " bound to exchange " << xname << " with routing key " << routing;
 					    })
-						.onError([this, name, binding, routing](const char *msg) {
-							AMQP_ERR << "error binding queue " << name << " to exchange " << binding.exchange().name << " with routing key " << routing;
+						.onError([this, name, xname, routing](const char *msg) {
+							AMQP_ERR << "error binding queue " << name << " to exchange " << xname << " with routing key " << routing;
 							connection->setError(msg);
 						});
 				}
@@ -1543,6 +1552,7 @@ protected:
 		t["Process-PID"] = strformat("%i", my_pid());
 		t["Listener-Name"] = listener.name;
 		t["HostName"] = std::string(dbk_node_hostname.s, dbk_node_hostname.len);
+		t["Server-UUID"] = server_uuid;
 
 		auto run = [t, this, should_encode](const std::smatch& m) {
 			std::ostringstream s;
@@ -2761,15 +2771,24 @@ void setup_relay_listener()
 	relay_x_args["x-hash-on"] = "relay-id";   // LavinMQ's; each broker ignores the other's
 	relay_x_args["x-nodename"] = node().c_str();
 
-	std::string relay_uuid = uuids::to_string(uuids::uuid_system_generator{}());
-	std::string exchange_name = strformat("relay.%s", relay_uuid.c_str());
+	// the instance's id (server_uuid, set before the listeners are made),
+	// the same ${Server-UUID} the config's exchanges use: a relay.* or
+	// presence.* exchange whose id is no live instance's is a leftover
+	std::string exchange_name = strformat("relay.%s", server_uuid.c_str());
 	Exchange relay_x(exchange_name, "x-consistent-hash", relay_x_args);
 	relay_x.options = kz::AMQPFlag::autodelete;
 	gExchanges[exchange_name] = relay_x;
 	relay_x.addBinding(relay, kz::RoutingKeys({encode(node())}));
 
+	// exclusive: the server-named queue belongs to the connection that
+	// declared it and goes with it. Bind and consume only follow the
+	// declare-ok, so a channel closed in between (a NOT_FOUND on the bind)
+	// left a queue that never had a consumer -- auto-delete never acts on
+	// it, and a non-exclusive queue outlives its connection: 12 left for
+	// good per failed setup (4 workers x 3 channels)
 	Queue relay_x_q;
 	relay_x_q.options = kz::AMQPFlag::autodelete;
+	relay_x_q.options |= kz::AMQPFlag::exclusive;
 	relay_x_q.consume.options = kz::AMQPFlag::noack;
 	relay_x_q.addBinding(relay_x, kz::RoutingKeys({"20"}));
 
