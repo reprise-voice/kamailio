@@ -1376,22 +1376,31 @@ protected:
 		if (delete_exchange_mutex.try_lock()) {
 			AMQP_DBG << "trying to remove exchange " << exchange.name;
 			auto *loop = ev_loop_new(0);
-			AMQPHandler handler(loop);
-			AMQPConnection c(&handler, info, name);
-			AMQP::TcpChannel ch(&c);
-			ch.removeExchange(exchange.name, AMQP::ifunused)
-					.onSuccess([exchange] {
-						AMQP_DBG << "exchange removed - " << exchange.name;
-					})
-					.onError([exchange](const char *msg) {
-						AMQP_DBG << "error removing exchange - " << exchange.name << " - "  << msg;
-					})
-					.onFinalize([&c, exchange] {
-						AMQP_DBG << "final to remove exchange " << exchange.name;
-						c.close(true);
-					});
-			 ev_run(loop, 0);
-			 ev_loop_destroy(loop);
+			{
+				AMQPHandler handler(loop);
+				AMQPConnection c(&handler, info, name);
+				AMQP::TcpChannel ch(&c);
+				ch.removeExchange(exchange.name, AMQP::ifunused)
+						.onSuccess([exchange] {
+							AMQP_DBG << "exchange removed - " << exchange.name;
+						})
+						.onError([exchange](const char *msg) {
+							AMQP_DBG << "error removing exchange - " << exchange.name << " - "  << msg;
+						})
+						.onFinalize([loop, exchange] {
+							AMQP_DBG << "final to remove exchange " << exchange.name;
+							// never close the connection inside its own callback: close(true)
+							// replaces the TcpConnected state whose process() is still running,
+							// and process() then writes into the freed state
+							ev_break(loop, EVBREAK_ALL);
+						});
+				ev_run(loop, 0);
+				// outside every callback, an immediate close is safe
+				c.close(true);
+			}
+			// the handler and connection destructors stop their watchers: the loop
+			// has to outlive them
+			ev_loop_destroy(loop);
 			 std::chrono::milliseconds wait = std::chrono::milliseconds(3000);
 			 std::this_thread::sleep_for(wait);
 			 AMQP_DBG << "finished remove exchange " << exchange.name;
