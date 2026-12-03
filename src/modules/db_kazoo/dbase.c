@@ -920,12 +920,13 @@ int db_kazoo_fetch_result(const db1_con_t* _h, db1_res_t** _r, const int nrows)
 	db_row_t *rows = NULL, *row;
 	db_val_t *val;
 	int is_new = 0;
-	struct db_kazoo_connection *conn = CON_DB_KAZOO(_h);
+	struct db_kazoo_connection *conn;
 
 	if (!_h || !_r || nrows < 0) {
 		LM_ERR("Invalid parameter value\n");
 		return -1;
 	}
+	conn = CON_DB_KAZOO(_h);
 
 	/* exit if the fetch count is zero */
 	if (nrows == 0) {
