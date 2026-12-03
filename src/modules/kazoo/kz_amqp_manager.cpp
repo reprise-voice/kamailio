@@ -2319,7 +2319,33 @@ protected:
 		}
 	}
 
+	/* these run inside the broker library's callbacks, where nothing catches:
+	 * an exception from a payload, such as a json type_error for a field of
+	 * the wrong type, would end the process and Kamailio with it. the
+	 * delivery is already acked, so it is dropped. the handlers read the
+	 * payload before they take shared memory or a waiting call, so that
+	 * nothing is left behind */
 	void OnMessage(const AMQPMessage &message, int worker_id, const std::string& zone, uint64_t deliveryTag, bool redelivered)
+	{
+		try {
+			on_message(message, worker_id, zone, deliveryTag, redelivered);
+		} catch(const std::exception& exc) {
+			AMQP_ERR << "listener " << _listener.name << ": dropping a delivery from " << message.exchange()
+			         << " (" << message.routingkey() << ") - " << exc.what() << " => " << message.body();
+		}
+	}
+
+	void OnReturned(const AMQPMessage &message, int worker_id, const std::string& zone, uint16_t code, const std::string &description)
+	{
+		try {
+			on_returned(message, worker_id, zone, code, description);
+		} catch(const std::exception& exc) {
+			AMQP_ERR << "listener " << _listener.name << ": dropping a returned publish to " << message.exchange()
+			         << " (" << message.routingkey() << ") - " << exc.what() << " => " << message.body();
+		}
+	}
+
+	void on_message(const AMQPMessage &message, int worker_id, const std::string& zone, uint64_t deliveryTag, bool redelivered)
 	{
 		const AMQP::Table& props = message.headers();
 		const std::string& sender_uuid = props["server_uuid"];
@@ -2398,7 +2424,7 @@ protected:
 
 	}
 
-	void OnReturned(const AMQPMessage &message, int worker_id, const std::string& zone, uint16_t code, const std::string &description)
+	void on_returned(const AMQPMessage &message, int worker_id, const std::string& zone, uint16_t code, const std::string &description)
 	{
 		json jobj;
 		try
@@ -2506,29 +2532,32 @@ protected:
 	void handle_event(const json& jobj, const uint64_t deliveryTag, const std::string& routingKey, bool returned = false)
 	{
 		if(!returned) kz_mt_update_stat(kz_stat_event_received, 1);
+
+		/* everything that can throw, before the shared memory */
+		bool has_category = jobj.find("Event-Category") != jobj.end();
+		bool has_name = jobj.find("Event-Name") != jobj.end();
+		std::string event_category = has_category ? jobj["Event-Category"].get<std::string>() : "";
+		std::string event_name = has_name ? jobj["Event-Name"].get<std::string>() : "";
+		std::string ci = kz_call_id(jobj);
+		int idx = GetWorkerIndex(routingKey, jobj);
+
 		kz_amqp_consumer_delivery_ptr ptr = kz_amqp_alloc_consumer_delivery();
 		if(ptr == NULL) {
 			AMQP_ERR << "error allocating shared memory for consumer delivery : " << jobj;
 			return;
 		}
 
-		std::string event_category;
-		std::string event_name;
-
 		ptr->type = KZ_AMQP_EVENT;
 		ptr->no_stat = returned;
 		ptr->delivery_tag = deliveryTag;
 		ptr->routing_key = kz_amqp_string_dup((char*)routingKey.c_str());
-		if(jobj.find("Event-Category") != jobj.end()) {
-			event_category = jobj["Event-Category"].get<std::string>();
+		if(has_category) {
 			ptr->event_category = kz_amqp_string_dup((char*)event_category.c_str());
 		}
-		if(jobj.find("Event-Name") != jobj.end()) {
-			event_name = jobj["Event-Name"].get<std::string>();
+		if(has_name) {
 			ptr->event_name = kz_amqp_string_dup((char*)event_name.c_str());
 		}
 
-		std::string ci = kz_call_id(jobj);
 		ptr->ci = kz_amqp_string_dup((char*)ci.c_str());
 
 
@@ -2537,7 +2566,6 @@ protected:
 		std::string str_payload = jobjStream.str();
 		ptr->payload = kz_amqp_string_dup((char*)str_payload.c_str());
 
-		int idx = GetWorkerIndex(routingKey, jobj);
 		AMQP_DBG << "sending to sip worker " << idx << " : " << routingKey << " : " << event_category << " : " << event_name;
 		AMQP_TRACE << "sending to sip worker " << idx << " : " << routingKey << " : " << event_category << " : " << event_name << " : " << jobj;
 		SendToSIPWorker(idx, ptr);
@@ -2551,6 +2579,10 @@ protected:
 		} else {
 			kz_mt_update_stat(kz_stat_calls_received, 1);
 		}
+
+		/* before the call is taken: a throw after that would leave its
+		 * caller waiting with no timeout left to release it */
+		std::string ci = kz_call_id(jobj);
 
 		kz_amqp_cmd_ptr cmd = NULL;
         sync_calls_mutex.lock();
@@ -2568,7 +2600,6 @@ protected:
     		cmd->return_payload = kz_amqp_string_dup((char*)str_payload.c_str());
     		cmd->return_code = cmd->return_payload == NULL || returned ? 500 : 200;
 			kz_mt_update_stat(kz_stat_calls_delivered, 1);
-			std::string ci = kz_call_id(jobj);
 			cmd->ci = kz_amqp_string_dup((char*)ci.c_str());
 
     		lock_release(&cmd->lock);
@@ -2583,6 +2614,8 @@ protected:
 			kz_mt_update_stat(kz_stat_transactions_received, 1);
 		}
 
+		std::string ci = kz_call_id(jobj);
+
 		kz_amqp_consumer_delivery_ptr ptr = kz_amqp_alloc_consumer_delivery();
 		if(ptr == NULL) {
 			AMQP_ERR << "error allocating shared memory for consumer delivery : " << jobj;
@@ -2591,7 +2624,6 @@ protected:
 		ptr->no_stat = returned;
 		ptr->type = KZ_AMQP_TRANSACTION;
 
-		std::string ci = kz_call_id(jobj);
 		ptr->ci = kz_amqp_string_dup((char*)ci.c_str());
 
 		char id[37];
@@ -2624,6 +2656,8 @@ protected:
 			return;
 		}
 
+		std::string ci = kz_call_id(jobj);
+
 		kz_amqp_consumer_delivery_ptr ptr = kz_amqp_alloc_consumer_delivery();
 		if(ptr == NULL) {
 			AMQP_ERR << "error allocating shared memory for consumer delivery : " << jobj;
@@ -2632,7 +2666,6 @@ protected:
 		ptr->no_stat = returned;
 		ptr->type = KZ_AMQP_RELAY;
 
-		std::string ci = kz_call_id(jobj);
 		ptr->ci = kz_amqp_string_dup((char*)ci.c_str());
 
 		char id[37];
