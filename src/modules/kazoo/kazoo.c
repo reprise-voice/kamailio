@@ -88,6 +88,7 @@ static void mod_destroy(void);
 
 stat_var *kz_stat_channels_closed;
 stat_var *kz_stat_publish_dropped;
+stat_var *kz_stat_consumers_cancelled;
 stat_var *kz_stat_event_delivered;
 stat_var *kz_stat_event_received;
 stat_var *kz_stat_messages_received;
@@ -442,6 +443,7 @@ stat_export_t mod_stats[] = {
 	{"relay-returned",       STAT_NO_RESET, &kz_stat_relay_returned},
 	{"channels-closed",       STAT_NO_RESET, &kz_stat_channels_closed},
 	{"publish-dropped",       STAT_NO_RESET, &kz_stat_publish_dropped},
+	{"consumers-cancelled",   STAT_NO_RESET, &kz_stat_consumers_cancelled},
 	{0, 0, 0}
 };
 
