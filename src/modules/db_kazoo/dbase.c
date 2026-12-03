@@ -189,22 +189,26 @@ static void db_kazoo_log_failed(sqlite3_stmt *stmt)
 static int db_kazoo_trace_handler(unsigned reason, void *pCtx, void * p, void* param)
 {
 	int64_t nano;
-	int ms;
+	int ms, level;
 	char *sql;
 	switch(reason) {
 	case SQLITE_TRACE_STMT:
-		sql = sqlite3_expanded_sql((sqlite3_stmt *)p);
-		LM_INFO("SQL=>%s\n", sql ? sql : sqlite3_sql((sqlite3_stmt *)p));
-		sqlite3_free(sql);
+		/* expand (and allocate) only when the line will be printed */
+		if(is_printable(L_INFO)) {
+			sql = sqlite3_expanded_sql((sqlite3_stmt *)p);
+			LM_INFO("SQL=>%s\n", sql ? sql : sqlite3_sql((sqlite3_stmt *)p));
+			sqlite3_free(sql);
+		}
 		break;
 	case SQLITE_TRACE_PROFILE:
 		if(cfg_get(db_kazoo, db_kazoo_cfg, trace_enable)) {
 			int filter = cfg_get(db_kazoo, db_kazoo_cfg, trace_filter);
 			nano = *((int64_t *)param);
 			ms = nano / 1000000;
-			if(filter == 0 || ms > filter) {
+			level = cfg_get(db_kazoo, db_kazoo_cfg, trace_log_level);
+			if((filter == 0 || ms > filter) && is_printable(level)) {
 				sql = sqlite3_expanded_sql((sqlite3_stmt *)p);
-				LOG(cfg_get(db_kazoo, db_kazoo_cfg, trace_log_level), "PROFILE=> (%i) : %s\n", ms, sql ? sql : sqlite3_sql((sqlite3_stmt *)p));
+				LOG(level, "PROFILE=> (%i) : %s\n", ms, sql ? sql : sqlite3_sql((sqlite3_stmt *)p));
 				sqlite3_free(sql);
 			}
 		}
