@@ -814,6 +814,9 @@ int db_kazoo_store_result(const db1_con_t* _h, db1_res_t** _r)
 			num_cols = sqlite3_column_count(stmt);
 			if (db_allocate_columns(res, num_cols) != 0) {
 				LM_ERR("ERROR ALLOCATING COLUMNS %d\n", num_cols);
+				/* db_allocate_columns frees but does not clear these */
+				RES_NAMES(res) = NULL;
+				RES_TYPES(res) = NULL;
 				goto err;
 			}
 			RES_COL_N(res) = num_cols;
