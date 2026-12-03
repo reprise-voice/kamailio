@@ -177,21 +177,39 @@ void db_kazoo_release_lock(struct db_kazoo_connection *conn)
 	}
 }
 
+/* sqlite3_expanded_sql allocates its result, which must go to sqlite3_free */
+static void db_kazoo_log_failed(sqlite3_stmt *stmt)
+{
+	char *sql = sqlite3_expanded_sql(stmt);
+
+	LM_CRIT("SQL FAILED> %s\n", sql ? sql : sqlite3_sql(stmt));
+	sqlite3_free(sql);
+}
+
 static int db_kazoo_trace_handler(unsigned reason, void *pCtx, void * p, void* param)
 {
 	int64_t nano;
-	int ms;
+	int ms, level;
+	char *sql;
 	switch(reason) {
 	case SQLITE_TRACE_STMT:
-		LM_INFO("SQL=>%s\n", sqlite3_expanded_sql((sqlite3_stmt *)p));
+		/* expand (and allocate) only when the line will be printed */
+		if(is_printable(L_INFO)) {
+			sql = sqlite3_expanded_sql((sqlite3_stmt *)p);
+			LM_INFO("SQL=>%s\n", sql ? sql : sqlite3_sql((sqlite3_stmt *)p));
+			sqlite3_free(sql);
+		}
 		break;
 	case SQLITE_TRACE_PROFILE:
 		if(cfg_get(db_kazoo, db_kazoo_cfg, trace_enable)) {
 			int filter = cfg_get(db_kazoo, db_kazoo_cfg, trace_filter);
 			nano = *((int64_t *)param);
 			ms = nano / 1000000;
-			if(filter == 0 || ms > filter) {
-				LOG(cfg_get(db_kazoo, db_kazoo_cfg, trace_log_level), "PROFILE=> (%i) : %s\n", ms, sqlite3_expanded_sql((sqlite3_stmt *)p));
+			level = cfg_get(db_kazoo, db_kazoo_cfg, trace_log_level);
+			if((filter == 0 || ms > filter) && is_printable(level)) {
+				sql = sqlite3_expanded_sql((sqlite3_stmt *)p);
+				LOG(level, "PROFILE=> (%i) : %s\n", ms, sql ? sql : sqlite3_sql((sqlite3_stmt *)p));
+				sqlite3_free(sql);
 			}
 		}
 		break;
@@ -273,6 +291,21 @@ static db1_res_t* db_kazoo_new_result(const db1_con_t* _h)
 	return res;
 }
 
+/* finalize the connection's statement when no result could take it */
+static void db_kazoo_drop_stmt(struct db_kazoo_connection *conn)
+{
+	if (conn->stmt != NULL) {
+		if(conn->failed) {
+			/* sqlite3_sql does not allocate, unlike sqlite3_expanded_sql */
+			LM_CRIT("SQL FAILED> %s\n", sqlite3_sql(conn->stmt));
+			conn->failed = 0;
+		}
+		sqlite3_finalize(conn->stmt);
+		update_stat(cmd_stat, -1);
+		conn->stmt = NULL;
+	}
+}
+
 static db1_res_t* db_kazoo_new_fetch_result(const db1_con_t* _h)
 {
 	db1_res_t* res = db_kazoo_new_result(_h);
@@ -310,6 +343,8 @@ static struct db_kazoo_connection * db_kazoo_new_connection(const struct db_id* 
 
 	rc = sqlite3_open_v2(id->database, &con->conn, flags, NULL);
 	if (rc != SQLITE_OK) {
+		/* sqlite allocates the handle even when the open fails */
+		sqlite3_close(con->conn);
 		pkg_free(con);
 		LM_ERR("failed to open sqlite database '%s'\n", id->database);
 		return NULL;
@@ -408,7 +443,7 @@ static void db_kazoo_cleanup_query(const db1_con_t* _h, db1_res_t** _r)
 
 	if (conn->stmt != NULL) {
 		if(conn->failed) {
-			LM_CRIT("SQL FAILED> %s\n", sqlite3_expanded_sql(conn->stmt));
+			db_kazoo_log_failed(conn->stmt);
 			conn->failed = 0;
 		}
 		rc = sqlite3_finalize(conn->stmt);
@@ -434,7 +469,7 @@ static void db_kazoo_cleanup_transaction(const db1_con_t* _c)
 
 	if (conn->stmt != NULL) {
 		if(conn->failed) {
-			LM_CRIT("SQL FAILED> %s\n", sqlite3_expanded_sql(conn->stmt));
+			db_kazoo_log_failed(conn->stmt);
 			conn->failed = 0;
 		}
 		conn->last_id = (int) sqlite3_last_insert_rowid(conn->conn);
@@ -504,7 +539,7 @@ int db_kazoo_free_result(db1_con_t* _h, db1_res_t* _r)
 
 	if (CON_DB_KAZOO(_h)->stmt != NULL) {
 		if(CON_DB_KAZOO(_h)->failed) {
-			LM_CRIT("SQL FAILED> %s\n", sqlite3_expanded_sql(CON_DB_KAZOO(_h)->stmt));
+			db_kazoo_log_failed(CON_DB_KAZOO(_h)->stmt);
 			CON_DB_KAZOO(_h)->failed = 0;
 		}
 		rc = sqlite3_finalize(CON_DB_KAZOO(_h)->stmt);
@@ -602,6 +637,8 @@ static int db_kazoo_prepare(const db1_con_t* _h, const str* _s)
 	rc = db_kazoo_bind_params(conn, stmt);
 	if (rc != SQLITE_OK) {
 		LM_ERR("failed to bind parameters: %.*s : %s\n", _s->len, _s->s, sqlite3_errmsg(conn->conn));
+		sqlite3_finalize(stmt);
+		update_stat(cmd_stat, -1);
 		return -1;
 	}
 
@@ -793,6 +830,7 @@ int db_kazoo_store_result(const db1_con_t* _h, db1_res_t** _r)
 
 	res = db_kazoo_new_result(_h);
 	if (res == NULL) {
+		db_kazoo_drop_stmt(conn);
 		goto no_mem;
 	}
 
@@ -803,6 +841,9 @@ int db_kazoo_store_result(const db1_con_t* _h, db1_res_t** _r)
 			num_cols = sqlite3_column_count(stmt);
 			if (db_allocate_columns(res, num_cols) != 0) {
 				LM_ERR("ERROR ALLOCATING COLUMNS %d\n", num_cols);
+				/* db_allocate_columns frees but does not clear these */
+				RES_NAMES(res) = NULL;
+				RES_TYPES(res) = NULL;
 				goto err;
 			}
 			RES_COL_N(res) = num_cols;
@@ -915,12 +956,13 @@ int db_kazoo_fetch_result(const db1_con_t* _h, db1_res_t** _r, const int nrows)
 	db_row_t *rows = NULL, *row;
 	db_val_t *val;
 	int is_new = 0;
-	struct db_kazoo_connection *conn = CON_DB_KAZOO(_h);
+	struct db_kazoo_connection *conn;
 
 	if (!_h || !_r || nrows < 0) {
 		LM_ERR("Invalid parameter value\n");
 		return -1;
 	}
+	conn = CON_DB_KAZOO(_h);
 
 	/* exit if the fetch count is zero */
 	if (nrows == 0) {
@@ -935,6 +977,7 @@ int db_kazoo_fetch_result(const db1_con_t* _h, db1_res_t** _r, const int nrows)
 		*_r = db_kazoo_new_fetch_result(_h);
 		if (*_r == 0) {
 			LM_ERR("no memory left\n");
+			db_kazoo_drop_stmt(conn);
 			return -2;
 		}
 
