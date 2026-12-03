@@ -278,7 +278,8 @@ static void db_kazoo_drop_stmt(struct db_kazoo_connection *conn)
 {
 	if (conn->stmt != NULL) {
 		if(conn->failed) {
-			LM_CRIT("SQL FAILED> %s\n", sqlite3_expanded_sql(conn->stmt));
+			/* sqlite3_sql does not allocate, unlike sqlite3_expanded_sql */
+			LM_CRIT("SQL FAILED> %s\n", sqlite3_sql(conn->stmt));
 			conn->failed = 0;
 		}
 		sqlite3_finalize(conn->stmt);
