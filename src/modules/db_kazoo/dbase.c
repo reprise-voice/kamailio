@@ -277,6 +277,10 @@ static db1_res_t* db_kazoo_new_result(const db1_con_t* _h)
 static void db_kazoo_drop_stmt(struct db_kazoo_connection *conn)
 {
 	if (conn->stmt != NULL) {
+		if(conn->failed) {
+			LM_CRIT("SQL FAILED> %s\n", sqlite3_expanded_sql(conn->stmt));
+			conn->failed = 0;
+		}
 		sqlite3_finalize(conn->stmt);
 		update_stat(cmd_stat, -1);
 		conn->stmt = NULL;
