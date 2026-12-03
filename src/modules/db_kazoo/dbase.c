@@ -944,6 +944,7 @@ int db_kazoo_fetch_result(const db1_con_t* _h, db1_res_t** _r, const int nrows)
 		*_r = db_kazoo_new_fetch_result(_h);
 		if (*_r == 0) {
 			LM_ERR("no memory left\n");
+			db_kazoo_drop_stmt(conn);
 			return -2;
 		}
 
