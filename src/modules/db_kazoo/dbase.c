@@ -1012,6 +1012,8 @@ int db_kazoo_fetch_result(const db1_con_t* _h, db1_res_t** _r, const int nrows)
 
 		if (db_allocate_row(*_r, row) != 0)
 			goto no_mem;
+		/* count the row now so an error below frees what it holds */
+		RES_ROW_N(*_r) = num_rows;
 
 		for (i = 0, val = ROW_VALUES(row); i < RES_COL_N(*_r); i++, val++) {
 			VAL_TYPE(val) = RES_TYPES(*_r)[i];
