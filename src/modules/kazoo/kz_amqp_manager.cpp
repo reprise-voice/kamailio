@@ -2585,13 +2585,15 @@ protected:
 		std::string ci = kz_call_id(jobj);
 
 		kz_amqp_cmd_ptr cmd = NULL;
-        sync_calls_mutex.lock();
-        auto search = sync_calls.find(msg_id.substr(7));
-        if (search != sync_calls.end()) {
-        	cmd = search->second;
-        	sync_calls.erase(search);
+        {
+        	/* released on a throw too: OnMessage catches and goes on */
+        	std::lock_guard<std::mutex> lck(sync_calls_mutex);
+        	auto search = sync_calls.find(msg_id.substr(7));
+        	if (search != sync_calls.end()) {
+        		cmd = search->second;
+        		sync_calls.erase(search);
+        	}
         }
-        sync_calls_mutex.unlock();
 
         if(cmd != NULL) {
     		std::ostringstream jobjStream;
