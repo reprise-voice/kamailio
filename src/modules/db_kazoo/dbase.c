@@ -320,6 +320,8 @@ static struct db_kazoo_connection * db_kazoo_new_connection(const struct db_id* 
 
 	rc = sqlite3_open_v2(id->database, &con->conn, flags, NULL);
 	if (rc != SQLITE_OK) {
+		/* sqlite allocates the handle even when the open fails */
+		sqlite3_close(con->conn);
 		pkg_free(con);
 		LM_ERR("failed to open sqlite database '%s'\n", id->database);
 		return NULL;
