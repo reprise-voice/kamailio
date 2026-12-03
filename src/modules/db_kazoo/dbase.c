@@ -273,6 +273,16 @@ static db1_res_t* db_kazoo_new_result(const db1_con_t* _h)
 	return res;
 }
 
+/* finalize the connection's statement when no result could take it */
+static void db_kazoo_drop_stmt(struct db_kazoo_connection *conn)
+{
+	if (conn->stmt != NULL) {
+		sqlite3_finalize(conn->stmt);
+		update_stat(cmd_stat, -1);
+		conn->stmt = NULL;
+	}
+}
+
 static db1_res_t* db_kazoo_new_fetch_result(const db1_con_t* _h)
 {
 	db1_res_t* res = db_kazoo_new_result(_h);
@@ -793,6 +803,7 @@ int db_kazoo_store_result(const db1_con_t* _h, db1_res_t** _r)
 
 	res = db_kazoo_new_result(_h);
 	if (res == NULL) {
+		db_kazoo_drop_stmt(conn);
 		goto no_mem;
 	}
 
