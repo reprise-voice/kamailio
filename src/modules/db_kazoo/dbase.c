@@ -177,13 +177,25 @@ void db_kazoo_release_lock(struct db_kazoo_connection *conn)
 	}
 }
 
+/* sqlite3_expanded_sql allocates its result, which must go to sqlite3_free */
+static void db_kazoo_log_failed(sqlite3_stmt *stmt)
+{
+	char *sql = sqlite3_expanded_sql(stmt);
+
+	LM_CRIT("SQL FAILED> %s\n", sql ? sql : sqlite3_sql(stmt));
+	sqlite3_free(sql);
+}
+
 static int db_kazoo_trace_handler(unsigned reason, void *pCtx, void * p, void* param)
 {
 	int64_t nano;
 	int ms;
+	char *sql;
 	switch(reason) {
 	case SQLITE_TRACE_STMT:
-		LM_INFO("SQL=>%s\n", sqlite3_expanded_sql((sqlite3_stmt *)p));
+		sql = sqlite3_expanded_sql((sqlite3_stmt *)p);
+		LM_INFO("SQL=>%s\n", sql ? sql : sqlite3_sql((sqlite3_stmt *)p));
+		sqlite3_free(sql);
 		break;
 	case SQLITE_TRACE_PROFILE:
 		if(cfg_get(db_kazoo, db_kazoo_cfg, trace_enable)) {
@@ -191,7 +203,9 @@ static int db_kazoo_trace_handler(unsigned reason, void *pCtx, void * p, void* p
 			nano = *((int64_t *)param);
 			ms = nano / 1000000;
 			if(filter == 0 || ms > filter) {
-				LOG(cfg_get(db_kazoo, db_kazoo_cfg, trace_log_level), "PROFILE=> (%i) : %s\n", ms, sqlite3_expanded_sql((sqlite3_stmt *)p));
+				sql = sqlite3_expanded_sql((sqlite3_stmt *)p);
+				LOG(cfg_get(db_kazoo, db_kazoo_cfg, trace_log_level), "PROFILE=> (%i) : %s\n", ms, sql ? sql : sqlite3_sql((sqlite3_stmt *)p));
+				sqlite3_free(sql);
 			}
 		}
 		break;
@@ -425,7 +439,7 @@ static void db_kazoo_cleanup_query(const db1_con_t* _h, db1_res_t** _r)
 
 	if (conn->stmt != NULL) {
 		if(conn->failed) {
-			LM_CRIT("SQL FAILED> %s\n", sqlite3_expanded_sql(conn->stmt));
+			db_kazoo_log_failed(conn->stmt);
 			conn->failed = 0;
 		}
 		rc = sqlite3_finalize(conn->stmt);
@@ -451,7 +465,7 @@ static void db_kazoo_cleanup_transaction(const db1_con_t* _c)
 
 	if (conn->stmt != NULL) {
 		if(conn->failed) {
-			LM_CRIT("SQL FAILED> %s\n", sqlite3_expanded_sql(conn->stmt));
+			db_kazoo_log_failed(conn->stmt);
 			conn->failed = 0;
 		}
 		conn->last_id = (int) sqlite3_last_insert_rowid(conn->conn);
@@ -521,7 +535,7 @@ int db_kazoo_free_result(db1_con_t* _h, db1_res_t* _r)
 
 	if (CON_DB_KAZOO(_h)->stmt != NULL) {
 		if(CON_DB_KAZOO(_h)->failed) {
-			LM_CRIT("SQL FAILED> %s\n", sqlite3_expanded_sql(CON_DB_KAZOO(_h)->stmt));
+			db_kazoo_log_failed(CON_DB_KAZOO(_h)->stmt);
 			CON_DB_KAZOO(_h)->failed = 0;
 		}
 		rc = sqlite3_finalize(CON_DB_KAZOO(_h)->stmt);
