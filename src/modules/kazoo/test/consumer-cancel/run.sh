@@ -212,6 +212,11 @@ else
 fi
 wait_for "the broker" 90 broker_ready
 
+# made here, so that it is this user's and this script can empty it: the
+# responder, root in its container on a rootful Docker host, would make it
+# root's and 0644. it appends, so it may run as anybody
+: > "$OUT/server-ids"
+chmod 666 "$OUT/server-ids"
 docker run -d --name "$RSP" --network "$NET" -v "$HERE/responder.py:/responder.py:ro" -v "$OUT:/out" \
 	--entrypoint python3 "$RESPONDER_IMAGE" /responder.py broker > /dev/null
 wait_for "the responder" 30 sh -c "docker logs $RSP 2>&1 | grep -q 'responder ready'"
@@ -268,24 +273,39 @@ fi
 # time, so a query can be lost only as its queue is deleted under it
 targets=$(reply_queues | cut -f1)
 count=$(printf '%s\n' "$targets" | grep -c . || true)
-start_queries 600
-sleep 0.5
-echo "C. deleting all $count reply queues while queries run"
-while IFS= read -r q; do
-	delete_queue "$q" &
-done <<< "$targets"
-wait
-# from here on, a query naming a deleted queue was sent after the broker
-# had deleted it
-: > "$OUT/server-ids"
-left=$(counter budget)
-need_int "the queries left" "$left"
-if [ "$left" -eq 0 ]; then
-	echo "FAIL: the queries were done before the queues were deleted: C did not test anything"
+if [ "$count" -eq 0 ]; then
+	echo "FAIL: C. no reply queue to delete"
 	result=1
+else
+	start_queries 600
+	sleep 0.5
+	echo "C. deleting all $count reply queues while queries run"
+	pids=()
+	while IFS= read -r q; do
+		delete_queue "$q" &
+		pids+=("$!")
+	done <<< "$targets"
+	# wait with no arguments returns 0 whatever the deletions returned
+	undeleted=0
+	for pid in "${pids[@]}"; do
+		wait "$pid" || undeleted=$((undeleted + 1))
+	done
+	# from here on, a query naming a deleted queue was sent after the broker
+	# had deleted it
+	: > "$OUT/server-ids"
+	if [ "$undeleted" -gt 0 ]; then
+		echo "FAIL: C. the broker did not delete $undeleted of the $count reply queues"
+		result=1
+	fi
+	left=$(counter budget)
+	need_int "the queries left" "$left"
+	if [ "$left" -eq 0 ]; then
+		echo "FAIL: the queries were done before the queues were deleted: C did not test anything"
+		result=1
+	fi
+	read -r ok fail <<< "$(wait_queries 600)"
+	judge "   during" 600 "$ok" "$fail" "$count"
 fi
-read -r ok fail <<< "$(wait_queries 600)"
-judge "   during" 600 "$ok" "$fail" "$count"
 
 # D: everything replaced
 sleep 2

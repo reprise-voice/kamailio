@@ -1224,8 +1224,11 @@ public:
 	bool setting_up() const { return !_open && usable(); }
 
 	/* this channel, or the one that replaces it, will be open soon: it is
-	 * setting up, or its consumer was cancelled and it is to be replaced */
-	bool pending() const { return setting_up() || _retiring || (_cancelled && usable()); }
+	 * setting up, or its consumer was cancelled and it is to be replaced.
+	 * that holds from the cancel until a repair puts the replacement in its
+	 * slot, after the broker has confirmed the close as well: a query that
+	 * finds no other channel waits for the replacement and is not refused */
+	bool pending() const { return setting_up() || _cancelled; }
 
 	/* the broker cancelled one of its consumers at some time */
 	bool cancelled() const { return _cancelled; }
@@ -1241,6 +1244,9 @@ public:
 	{
 		return _retiring && std::chrono::steady_clock::now() - _retired_at > limit;
 	}
+
+	/* when retire() started closing it */
+	std::chrono::steady_clock::time_point retired_at() const { return _retired_at; }
 
 	/* close a channel whose consumer was cancelled. it is replaced once the
 	 * broker has confirmed the close, as a channel the broker closed is */
@@ -1874,9 +1880,23 @@ protected:
 			}
 			ch->retire();
 		}
-		if(!retire_timer.is_active() && std::any_of(channels.begin(), channels.end(),
-				[](const AMQPChannel *ch) { return ch->retiring(); })) {
-			retire_timer.start(RETIRE_LIMIT + REPAIR_DELAY, 0.);
+		/* due when the oldest close still waiting reaches its limit. a close
+		 * confirmed since the timer was set moves that later, and a close the
+		 * timer was not set for may have started up to RETIRE_LIMIT after the
+		 * one it was, so it is set again on every pass */
+		retire_timer.stop();
+		bool any_retiring = false;
+		auto oldest = std::chrono::steady_clock::time_point::max();
+		for(const AMQPChannel *ch : channels) {
+			if(ch->retiring()) {
+				any_retiring = true;
+				oldest = std::min(oldest, ch->retired_at());
+			}
+		}
+		if(any_retiring) {
+			double left = RETIRE_LIMIT
+					- std::chrono::duration<double>(std::chrono::steady_clock::now() - oldest).count();
+			retire_timer.start((left > 0. ? left : 0.) + REPAIR_DELAY, 0.);
 		}
 		if(retiring == 1) {
 			AMQP_WARN << "listener " << listener.name << " in zone " << zone << ": on channel " << retire_id
