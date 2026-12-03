@@ -88,6 +88,7 @@ extern stat_var *kz_stat_relay_delivered;
 extern stat_var *kz_stat_relay_returned;
 extern stat_var *kz_stat_channels_closed;
 extern stat_var *kz_stat_publish_dropped;
+extern stat_var *kz_stat_consumers_cancelled;
 
 int fork_process(int child_id,char *desc,int make_sock);
 void kz_amqp_cb_ok(kz_amqp_cmd_ptr cmd);
@@ -1195,6 +1196,7 @@ public:
 		 * it only takes note: the worker replaces the channel from its timer */
 		this->onError([this](const char *message) {
 			_open = false;
+			_retiring = false;
 			_reason = message ? message : "";
 			if(closed) closed();
 		});
@@ -1204,17 +1206,64 @@ public:
 	/* everything the channel declares, binds and consumes has been confirmed,
 	 * and it has not been closed since. until then each of those steps is
 	 * waiting on the broker, and an error on the channel fails the step, which
-	 * resets the connection: a publish that may be refused must not go there */
-	bool open() const { return _open && usable(); }
+	 * resets the connection: a publish that may be refused must not go there.
+	 * a channel whose consumer was cancelled is not open either: publish()
+	 * gives every publish without a Server-ID the channel's reply queue, and
+	 * a reply to that queue is lost */
+	bool open() const { return _open && usable() && !_cancelled; }
 
 	/* open, and with the reply queue a query names as its Server-ID */
 	bool can_reply() const { return open() && !server_id.empty(); }
 
-	/* closed, by the broker or with its connection */
-	bool failed() const { return !usable(); }
+	/* closed, by the broker or with its connection. a channel this worker is
+	 * closing is not, until the broker has confirmed it: its id is in use
+	 * until then, and a replacement must not take it */
+	bool failed() const { return !usable() && !_retiring; }
 
 	/* neither: it will be open once the broker has confirmed its set-up */
 	bool setting_up() const { return !_open && usable(); }
+
+	/* this channel, or the one that replaces it, will be open soon: it is
+	 * setting up, or its consumer was cancelled and it is to be replaced.
+	 * that holds from the cancel until a repair puts the replacement in its
+	 * slot, after the broker has confirmed the close as well: a query that
+	 * finds no other channel waits for the replacement and is not refused */
+	bool pending() const { return setting_up() || _cancelled; }
+
+	/* the broker cancelled one of its consumers at some time */
+	bool cancelled() const { return _cancelled; }
+
+	/* cancelled, still open, and not yet being closed */
+	bool to_retire() const { return _cancelled && usable() && !_retiring; }
+
+	/* being closed, and the broker has not confirmed it yet */
+	bool retiring() const { return _retiring; }
+
+	/* being closed, and the broker has not confirmed it within limit */
+	bool retire_overdue(std::chrono::steady_clock::duration limit) const
+	{
+		return _retiring && std::chrono::steady_clock::now() - _retired_at > limit;
+	}
+
+	/* when retire() started closing it */
+	std::chrono::steady_clock::time_point retired_at() const { return _retired_at; }
+
+	/* close a channel whose consumer was cancelled. it is replaced once the
+	 * broker has confirmed the close, as a channel the broker closed is */
+	void retire()
+	{
+		_retiring = true;
+		_retired_at = std::chrono::steady_clock::now();
+		close()
+			.onSuccess([this] {
+				_retiring = false;
+				if(closed) closed();
+			})
+			.onError([this](const char *message) {
+				_retiring = false;
+				if(closed) closed();
+			});
+	}
 
 	/* it was open at some time */
 	bool opened_once() const { return _opened_once; }
@@ -1352,6 +1401,9 @@ protected:
 	bool _open = false;
 	bool _opened_once = false;
 	bool _replacement = false;
+	bool _cancelled = false;
+	bool _retiring = false;
+	std::chrono::steady_clock::time_point _retired_at;
 	unsigned int _setup = 0;
 	std::string _reason;
 	std::string _consumerTag;
@@ -1375,10 +1427,11 @@ protected:
 	 * its connection has done this set-up before, so the cause is more
 	 * likely passing than the connection's. the channel's onError has it
 	 * replaced, and the worker gives the connection up if replacements keep
-	 * failing */
+	 * failing. a channel whose consumer was cancelled is being replaced
+	 * already, and a step it had still waiting fails when it is closed */
 	void setup_failed(const char *msg)
 	{
-		if(!_replacement) {
+		if(!_replacement && !_cancelled) {
 			connection->setError(msg);
 		}
 	}
@@ -1578,12 +1631,26 @@ protected:
 
 	    };
 
+	    /* the broker cancels a consumer and leaves its channel open when the
+	     * queue is deleted, or its node is lost. the channel would go on
+	     * naming that queue as the Server-ID of its queries, and every reply
+	     * to them would be lost. this runs from inside the library, so it only
+	     * takes note: the worker closes the channel and replaces it, and the
+	     * replacement declares a queue of its own */
+	    auto cancelCb = [name, this](const std::string &consumertag) {
+			_cancelled = true;
+			_reason = "the broker cancelled its consumer on queue " + name;
+			kz_mt_update_stat(kz_stat_consumers_cancelled, 1);
+			if(closed) closed();
+	    };
+
 	    if(queue.consume.qos.prefetch_count > 0) {
 	        setQos(queue.consume.qos.prefetch_count, queue.consume.qos.is_shared);
 	    }
 
 	    setup_step();
 	    consume(name, queue.consume.options, queue.consume.arguments)
+			.onCanceled(cancelCb)
 			.onConsuming(startCb)
 			.onMessage(messageCb)
 			.onError(errorCb);
@@ -1683,6 +1750,7 @@ public:
 		federated(_federated)
 		{
 			repair_timer.set<AMQPWorker, &AMQPWorker::on_repair>(this);
+			retire_timer.set<AMQPWorker, &AMQPWorker::on_repair>(this);
 			flush_timer.set<AMQPWorker, &AMQPWorker::on_flush>(this);
 		};
 
@@ -1705,6 +1773,7 @@ protected:
 	/* everything below runs on this worker's own thread: the pipe, the
 	 * library's callbacks and the timer share its loop, so channels needs no lock */
 	ev::timer repair_timer{raw_loop};
+	ev::timer retire_timer{raw_loop};
 	ev::timer flush_timer{raw_loop};
 	AMQPConnection *cur_connection = nullptr;
 	AMQPHandler *cur_handler = nullptr;
@@ -1730,6 +1799,11 @@ protected:
 	 * second broker on to it */
 	unsigned int failed_repairs = 0;
 	static constexpr unsigned int REPAIR_GIVE_UP = 5;
+
+	/* seconds the broker has to confirm the close of a channel whose
+	 * consumer it cancelled. its id is not free before that, so a channel
+	 * not confirmed by then cannot be replaced, and the connection is reset */
+	static constexpr double RETIRE_LIMIT = 5.0;
 
 	AMQPChannel* new_channel(AMQPConnection *c)
 	{
@@ -1777,6 +1851,62 @@ protected:
 			return;
 		}
 
+		auto limit = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+				std::chrono::duration<double>(RETIRE_LIMIT));
+		for(AMQPChannel *ch : channels) {
+			if(ch->retire_overdue(limit)) {
+				AMQP_ERR << "listener " << listener.name << " in zone " << zone << ": channel " << ch->id()
+				         << " to " << cur_connection->endpoint() << " was not confirmed closed in "
+				         << RETIRE_LIMIT << " s. reconnecting";
+				cur_connection->setError("a channel was not confirmed closed");
+				return;
+			}
+		}
+
+		/* a channel whose consumer the broker cancelled is closed here, and
+		 * replaced by a later pass, once the broker has confirmed the close:
+		 * its id is not free before that. retire_timer comes back to check
+		 * that the broker did confirm it */
+		size_t retiring = 0;
+		uint16_t retire_id = 0;
+		std::string retire_reason;
+		for(AMQPChannel *ch : channels) {
+			if(!ch->to_retire()) {
+				continue;
+			}
+			if(retiring++ == 0) {
+				retire_id = ch->id();
+				retire_reason = ch->reason();
+			}
+			ch->retire();
+		}
+		/* due when the oldest close still waiting reaches its limit. a close
+		 * confirmed since the timer was set moves that later, and a close the
+		 * timer was not set for may have started up to RETIRE_LIMIT after the
+		 * one it was, so it is set again on every pass */
+		retire_timer.stop();
+		bool any_retiring = false;
+		auto oldest = std::chrono::steady_clock::time_point::max();
+		for(const AMQPChannel *ch : channels) {
+			if(ch->retiring()) {
+				any_retiring = true;
+				oldest = std::min(oldest, ch->retired_at());
+			}
+		}
+		if(any_retiring) {
+			double left = RETIRE_LIMIT
+					- std::chrono::duration<double>(std::chrono::steady_clock::now() - oldest).count();
+			retire_timer.start((left > 0. ? left : 0.) + REPAIR_DELAY, 0.);
+		}
+		if(retiring == 1) {
+			AMQP_WARN << "listener " << listener.name << " in zone " << zone << ": on channel " << retire_id
+			          << " to " << cur_connection->endpoint() << " " << retire_reason << ". closing it to replace it";
+		} else if(retiring > 1) {
+			AMQP_WARN << "listener " << listener.name << " in zone " << zone << ": on " << retiring
+			          << " channels to " << cur_connection->endpoint() << ", channel " << retire_id << " first, "
+			          << retire_reason << ". closing them to replace them";
+		}
+
 		/* every closed channel goes before any new one is made: a channel gives
 		 * its id back as it is destroyed, and a new one may have taken that id */
 		std::vector<size_t> slots;
@@ -1793,7 +1923,11 @@ protected:
 				first_id = old->id();
 				first_reason = old->reason();
 			}
-			kz_mt_update_stat(kz_stat_channels_closed, 1);
+			/* the broker closed it, or its consumer was cancelled and this
+			 * worker closed it: that one is counted in consumers-cancelled */
+			if(!old->cancelled()) {
+				kz_mt_update_stat(kz_stat_channels_closed, 1);
+			}
 			delete old;
 			channels[i] = nullptr;
 			slots.push_back(i);
@@ -1844,10 +1978,10 @@ protected:
 	}
 
 	/* the channel at idx if it can take this publish, else the next that can.
-	 * with none that can: nullptr while one is being set up, for the publish
-	 * to wait for it, else the channel at idx, which refuses it. a channel in
-	 * set-up is never given a publish: one the broker refuses there fails the
-	 * set-up, and that resets the connection */
+	 * with none that can: nullptr while one is being set up or replaced, for
+	 * the publish to wait for it, else the channel at idx, which refuses it.
+	 * a channel in set-up is never given a publish: one the broker refuses
+	 * there fails the set-up, and that resets the connection */
 	AMQPChannel* select(size_t idx, bool needs_reply)
 	{
 		size_t count = channels.size();
@@ -1857,7 +1991,7 @@ protected:
 			if(needs_reply ? c->can_reply() : c->open()) {
 				return c;
 			}
-			if(c->setting_up()) {
+			if(c->pending()) {
 				pending = true;
 			}
 		}
@@ -1972,6 +2106,7 @@ protected:
 			channels.clear();
 
 			repair_timer.stop();
+			retire_timer.stop();
 			flush_timer.stop();
 			failed_repairs = 0;
 			cur_connection = nullptr;

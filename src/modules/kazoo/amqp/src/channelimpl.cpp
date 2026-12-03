@@ -863,19 +863,26 @@ DeferredConsumer *ChannelImpl::consumer(const std::string &consumertag) const
     return iter == _consumers.end() ? nullptr : iter->second.get();
 }
 
-bool ChannelImpl::reportCanceled(const std::string& consumerTag)
+bool ChannelImpl::reportCanceled(const std::string& consumerTag, bool noWait)
 {
-    BasicCancelOKFrame frame(_id, consumerTag);
-
-    // send the frame
-    send(frame);
+    // a broker cancels a consumer with no-wait set (RabbitMQ and LavinMQ
+    // always do), and then a cancel-ok is a method it does not expect.
+    // RabbitMQ closes the connection for it: 4.3.5 fails the channel with
+    // {shutdown,badarg}, and 3.13's source answers 503 COMMAND_INVALID.
+    // LavinMQ closes the channel (540 NOT_IMPLEMENTED)
+    if (!noWait) send(BasicCancelOKFrame(_id, consumerTag));
 
     // we are going to call callbacks that could destruct the channel
     Monitor monitor(this);
 
     auto iter = _consumers.find(consumerTag);
     if(iter != _consumers.end()) {
-    	iter->second->reportCanceled(consumerTag);
+        // keep the consumer alive through its own callback
+        auto consumer = iter->second;
+        consumer->reportCanceled(consumerTag);
+
+        // leap out if the channel no longer exists
+        if (!monitor.valid()) return false;
     }
 
     // remove consumer

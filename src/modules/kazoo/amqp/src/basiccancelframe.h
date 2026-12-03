@@ -122,7 +122,7 @@ public:
 
         Monitor monitor(connection);
 
-        channel->reportCanceled(_consumerTag);
+        channel->reportCanceled(_consumerTag, noWait());
 
         // check if connection still exists
         if (!monitor.valid()) return false;
