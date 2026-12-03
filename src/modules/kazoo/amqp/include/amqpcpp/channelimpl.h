@@ -671,7 +671,13 @@ public:
         return true;
     }
 
-    bool reportCanceled(const std::string& consumerTag);
+    /**
+     *  Report that the broker cancelled a consumer
+     *  @param  consumerTag     the consumer it cancelled
+     *  @param  noWait          the broker expects no cancel-ok
+     *  @return bool            is the channel still valid?
+     */
+    bool reportCanceled(const std::string& consumerTag, bool noWait);
 
     /**
      *  Report an error message on a channel
