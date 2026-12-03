@@ -889,6 +889,12 @@ int db_kazoo_store_result(const db1_con_t* _h, db1_res_t** _r)
 		rc = db_kazoo_step2(conn);
 	}
 
+	if (rc != SQLITE_DONE) {
+		LM_ERR("query failed after %d rows: %d - %s\n", num_rows, rc,
+				sqlite3_errmsg(conn->conn));
+		goto err;
+	}
+
 	*_r = res;
 	return 0;
 
@@ -942,6 +948,9 @@ int db_kazoo_fetch_result(const db1_con_t* _h, db1_res_t** _r, const int nrows)
 	} else {
 		rc = RES_RC_DB_KAZOO(*_r);
 	}
+
+	if (rc != SQLITE_ROW && rc != SQLITE_DONE)
+		goto step_err;
 
 	if(is_new == 1) {
 
@@ -1048,6 +1057,9 @@ int db_kazoo_fetch_result(const db1_con_t* _h, db1_res_t** _r, const int nrows)
 		}
 	}
 
+	if (rc != SQLITE_ROW && rc != SQLITE_DONE)
+		goto step_err;
+
 	RES_ROW_N(*_r) = num_rows;     /* rows in this result set */
 	RES_NUM_ROWS(*_r) += num_rows; /* rows in total */
 	RES_LAST_ROW(*_r) = RES_NUM_ROWS(*_r);
@@ -1055,6 +1067,9 @@ int db_kazoo_fetch_result(const db1_con_t* _h, db1_res_t** _r, const int nrows)
 
 	return 0;
 
+step_err:
+	LM_ERR("fetch failed: %d - %s\n", rc, sqlite3_errmsg(conn->conn));
+	goto err;
 no_mem:
 	LM_ERR("no private memory left\n");
 err:
