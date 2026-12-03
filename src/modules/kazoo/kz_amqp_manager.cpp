@@ -1346,7 +1346,7 @@ public:
 
 		envelope.setHeaders(arguments);
 
-		if(payload.find("Msg-ID") != payload.end()) {
+		if(payload.find("Msg-ID") != payload.end() && payload["Msg-ID"].is_string()) {
 			std::string msg_id = payload["Msg-ID"].get<std::string>();
 			envelope.setMessageID(msg_id);
 		}
@@ -2688,6 +2688,19 @@ protected:
 };
 
 
+/* a command's payload: the handlers set and read its fields, which throws for
+ * any other JSON value, so a frame or a script payload of [1] or 5 would end
+ * the process. the script functions and the websocket relay only check that
+ * it parses */
+static json parse_object(const char* payload)
+{
+	json j = json::parse(payload);
+	if(!j.is_object()) {
+		throw std::invalid_argument("not a JSON object");
+	}
+	return j;
+}
+
 class Manager : public kz::PipeWorker<kz_amqp_cmd_ptr>
 {
 public:
@@ -2777,7 +2790,7 @@ protected:
 		json payload;
 		try
 		{
-			payload = json::parse(cmd->payload);
+			payload = parse_object(cmd->payload);
 		}
 		catch(const std::exception& exc)
 		{
@@ -2814,7 +2827,10 @@ protected:
 
 		envelope["routing-key"] = routing_key;
 		envelope["payload"] = payload;
-		if(payload.find("Msg-ID") != payload.end()) {
+		/* the workers take AMQP-Hash, and publish() the Msg-ID, as strings */
+		if(payload.find("Msg-ID") != payload.end() && !payload["Msg-ID"].is_string()) {
+			AMQP_WARN << "publish to " << exchange << " (" << routing_key << ") has a Msg-ID that is not a string, published without a message id";
+		} else if(payload.find("Msg-ID") != payload.end()) {
 			envelope["AMQP-Hash"] = payload["Msg-ID"];
 		}
 
@@ -2852,11 +2868,14 @@ protected:
 		json payload;
 		try
 		{
-			payload = json::parse(cmd->payload);
+			payload = parse_object(cmd->payload);
 		}
 		catch(const std::exception& exc)
 		{
 			AMQP_ERR << "error parsing body - " << exc.what() << " => " << cmd->payload;
+			/* its caller waits on the lock, with no timeout yet to release it */
+			cmd->return_code = -1;
+			lock_release(&cmd->lock);
 			return;
 		}
 
@@ -2910,7 +2929,7 @@ protected:
 		json payload;
 		try
 		{
-			payload = json::parse(cmd->payload);
+			payload = parse_object(cmd->payload);
 		}
 		catch(const std::exception& exc)
 		{
@@ -2951,7 +2970,7 @@ protected:
 		json payload;
 		try
 		{
-			payload = json::parse(cmd->payload);
+			payload = parse_object(cmd->payload);
 		}
 		catch(const std::exception& exc)
 		{
@@ -2974,7 +2993,10 @@ protected:
 
 		envelope["exchange"] = "relay";
 		envelope["routing-key"] = "c-beam";
-		if (payload.find("request_id") != payload.end()) {
+		/* the frame is the websocket client's: anyone connected can send one */
+		if (payload.find("request_id") != payload.end() && !payload["request_id"].is_string()) {
+			AMQP_WARN << "relay frame's request_id is not a string, relayed without a Msg-ID : " << payload["request_id"];
+		} else if (payload.find("request_id") != payload.end()) {
 			AMQP_DBG << "adding request_id - " << payload["request_id"];
 			payload["Msg-ID"] = payload["request_id"].get<std::string>();
 		}
