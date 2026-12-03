@@ -612,6 +612,8 @@ static int db_kazoo_prepare(const db1_con_t* _h, const str* _s)
 	rc = db_kazoo_bind_params(conn, stmt);
 	if (rc != SQLITE_OK) {
 		LM_ERR("failed to bind parameters: %.*s : %s\n", _s->len, _s->s, sqlite3_errmsg(conn->conn));
+		sqlite3_finalize(stmt);
+		update_stat(cmd_stat, -1);
 		return -1;
 	}
 
