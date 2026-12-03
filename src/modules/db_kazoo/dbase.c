@@ -961,8 +961,10 @@ int db_kazoo_fetch_result(const db1_con_t* _h, db1_res_t** _r, const int nrows)
 		}
 
 		if (db_allocate_columns(*_r, num_cols) != 0) {
-			LM_ERR("no memory left\n");
-			return 0;
+			/* on failure it may have freed RES_NAMES without clearing it */
+			RES_NAMES(*_r) = NULL;
+			RES_TYPES(*_r) = NULL;
+			goto no_mem;
 		}
 
 		RES_COL_N(*_r) = num_cols;
