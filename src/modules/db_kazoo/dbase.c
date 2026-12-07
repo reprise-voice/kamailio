@@ -489,6 +489,19 @@ static void db_kazoo_cleanup_transaction(const db1_con_t* _c)
 }
 
 /*
+ * Start a statement with no binds. val2str counts them on the connection as
+ * the SQL is built, and only a successful prepare clears the count, so a
+ * statement whose build or prepare failed left it set. The next statement
+ * then numbered its parameters after the stale ones and bound them from
+ * pointers to the failed caller's values, long gone.
+ */
+static inline void db_kazoo_reset_binds(const db1_con_t* _h)
+{
+	if (_h && CON_DB_KAZOO(_h))
+		CON_DB_KAZOO(_h)->bindpos = 0;
+}
+
+/*
  * Convert value to sql-string as db bind index
  */
 static int db_kazoo_val2str(const db1_con_t* _c, const db_val_t* _v, char* _s, int* _len)
@@ -1152,7 +1165,10 @@ err:
  */
 int db_kazoo_query(const db1_con_t* _h, const db_key_t* _k, const db_op_t* _op, const db_val_t* _v, const db_key_t* _c, int _n, int _nc, const db_key_t _o, db1_res_t** _r)
 {
-	int rc = db_do_query(_h, _k, _op, _v, _c, _n, _nc, _o, _r, db_kazoo_val2str, db_kazoo_prepare_with_limit, db_kazoo_store_result);
+	int rc;
+
+	db_kazoo_reset_binds(_h);
+	rc = db_do_query(_h, _k, _op, _v, _c, _n, _nc, _o, _r, db_kazoo_val2str, db_kazoo_prepare_with_limit, db_kazoo_store_result);
 
 	/* The rows are stored, so the statement is done with. Leaving it on the
 	 * connection leaks it if the caller makes another call before freeing
@@ -1179,6 +1195,7 @@ int db_kazoo_insert(const db1_con_t* _h, const db_key_t* _k, const db_val_t* _v,
 {
 	int rc = -1;
 
+	db_kazoo_reset_binds(_h);
 	rc = db_do_insert(_h, _k, _v, _n, db_kazoo_val2str, db_kazoo_prepare);
 	if (rc == 0) {
 		rc = db_kazoo_transaction(_h);
@@ -1202,6 +1219,7 @@ int db_kazoo_delete(const db1_con_t* _h, const db_key_t* _k, const db_op_t* _o, 
 {
 	int rc;
 
+	db_kazoo_reset_binds(_h);
 	rc = db_do_delete(_h, _k, _o, _v, _n, db_kazoo_val2str, db_kazoo_prepare);
 	if (rc == 0) {
 		rc = db_kazoo_transaction(_h);
@@ -1227,6 +1245,7 @@ int db_kazoo_update(const db1_con_t* _h, const db_key_t* _k, const db_op_t* _o, 
 {
 	int rc;
 
+	db_kazoo_reset_binds(_h);
 	rc = db_do_update(_h, _k, _o, _v, _uk, _uv, _n, _un, db_kazoo_val2str, db_kazoo_prepare);
 	if (rc == 0) {
 		rc = db_kazoo_transaction(_h);
@@ -1242,6 +1261,7 @@ int db_kazoo_raw_query(const db1_con_t* _h, const str* _s, db1_res_t** _r)
 {
 	int rc;
 
+	db_kazoo_reset_binds(_h);
 	rc = db_kazoo_do_submit_query(_h, _s, db_kazoo_prepare);
 	if (rc == 0) {
 		if(!strncasecmp(_s->s, "SELECT ", 7)) {
@@ -1276,6 +1296,7 @@ int db_kazoo_replace(const db1_con_t* _h, const db_key_t* _k,
 {
 	int rc;
 
+	db_kazoo_reset_binds(_h);
 	rc = db_kazoo_do_replace(_h, _k, _v, _n, db_kazoo_val2str, db_kazoo_prepare);
 	if (rc == 0) {
 		rc = db_kazoo_transaction(_h);
