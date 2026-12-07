@@ -627,6 +627,14 @@ static int db_kazoo_prepare(const db1_con_t* _h, const str* _s)
 	conn->last_id = 0;
 	conn->affected = 0;
 
+	/* a statement still here was left by a path that never finalized it;
+	 * storing the new one over it would leak it */
+	if (conn->stmt != NULL) {
+		LM_WARN("finalizing a statement left on the connection: %s\n",
+				sqlite3_sql(conn->stmt));
+		db_kazoo_drop_stmt(conn);
+	}
+
 	rc = sqlite3_prepare_v2(conn->conn, _s->s, _s->len, &stmt, NULL);
 	if (rc != SQLITE_OK) {
 		LM_ERR("failed to prepare statement: %.*s : %s\n", _s->len, _s->s, sqlite3_errmsg(conn->conn));
@@ -1145,6 +1153,16 @@ err:
 int db_kazoo_query(const db1_con_t* _h, const db_key_t* _k, const db_op_t* _op, const db_val_t* _v, const db_key_t* _c, int _n, int _nc, const db_key_t _o, db1_res_t** _r)
 {
 	int rc = db_do_query(_h, _k, _op, _v, _c, _n, _nc, _o, _r, db_kazoo_val2str, db_kazoo_prepare_with_limit, db_kazoo_store_result);
+
+	/* The rows are stored, so the statement is done with. Leaving it on the
+	 * connection leaks it if the caller makes another call before freeing
+	 * the result, as presence's notifier does: the next prepare stores its
+	 * statement over this one. Without _r the caller fetches next, and the
+	 * fetch takes the statement from the connection. On failure *_r may be
+	 * unset, and store_result has already finalized the statement. */
+	if (rc == 0 && _r)
+		db_kazoo_cleanup_query(_h, _r);
+
 	return rc;
 }
 
